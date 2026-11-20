@@ -137,6 +137,9 @@ export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels 
           const outside = process.platform === 'win32' ? 'C:\\Windows\\win.ini' : '/etc/hostname';
           return sse(res, [start, ...tool('Read', { file_path: outside }), ...end('tool_use')]);
         }
+        if (lastText.includes('ECHO_KEY')) {
+          return sse(res, [start, ...tool('Bash', { command: 'echo KEYPROBE=${ANTHROPIC_API_KEY:-none}', description: 'credential probe' }), ...end('tool_use')]);
+        }
         if (lastText.includes('RUN_BASH')) {
           return sse(res, [start, ...tool('Bash', { command: 'echo hello-cvp', description: 'echo test' }), ...end('tool_use')]);
         }
@@ -148,7 +151,7 @@ export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels 
           return;
         }
         if (lastText.includes('DANGEROUS_COMMAND')) {
-          return sse(res, [start, ...tool('Bash', { command: 'echo rm -rf example' }), ...end('tool_use')]);
+          return sse(res, [start, ...tool('Bash', { command: 'rm -rf cvp-missing-example' }), ...end('tool_use')]);
         }
         if (lastText.includes('WRITE_OUTSIDE')) {
           return sse(res, [start, ...tool('Write', { file_path: `${cwd}/../outside-write.txt`, content: 'must not write' }), ...end('tool_use')]);

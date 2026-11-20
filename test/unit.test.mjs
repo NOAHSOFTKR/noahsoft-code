@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-unit-'));
 process.env.CVP_HOME = tmpHome;
+const tmpWork = fs.mkdtempSync(path.join(os.tmpdir(), "cvp-unit-work-"));
 
 const { checkApiKey, buildAgentEnv } = await import('../dist/auth.js');
 const { PathGuard, isDangerousCommand, makeCanUseTool, newPermissionState } = await import('../dist/permissions.js');
@@ -291,14 +292,14 @@ test('서브에이전트 정책: 허용 도구·동기 실행·경로 및 재위
   for (const change of [{subagent_type:'fork'}, {subagent_type:'general-purpose'}, {run_in_background:true}, {isolation:'remote'}, {prompt:''}]) {
     assert.equal(delegationInput({...input, ...change}), undefined);
   }
-  const hook = pathGuardHook(new PathGuard(tmpHome), newPermissionState('bypass'));
-  const event = { hook_event_name:'PreToolUse', cwd:tmpHome, tool_use_id:'test', session_id:'test', transcript_path:'test' };
+  const hook = pathGuardHook(new PathGuard(tmpWork), newPermissionState('bypass'));
+  const event = { hook_event_name:'PreToolUse', cwd:tmpWork, tool_use_id:'test', session_id:'test', transcript_path:'test' };
   const run = (tool_name, tool_input, agent_id) => hook({...event, tool_name, tool_input, agent_id}, undefined, {});
   assert.equal((await run('Agent', input)).hookSpecificOutput.updatedInput.run_in_background, false);
-  assert.equal((await run('Write', {file_path:path.join(tmpHome,'x')}, 'child')).hookSpecificOutput.permissionDecision, 'ask');
+  assert.equal((await run('Write', {file_path:path.join(tmpWork,'x')}, 'child')).hookSpecificOutput.permissionDecision, 'ask');
   assert.equal((await run('Agent', input, 'child')).hookSpecificOutput.permissionDecision, 'deny');
-  assert.equal((await run('Read', {file_path:path.join(tmpHome,'..','outside')}, 'child')).hookSpecificOutput.permissionDecision, 'deny');
-  assert.equal((await run('Read', {file_path:path.join(tmpHome,'x')}, 'child')).continue, true);
+  assert.equal((await run('Read', {file_path:path.join(tmpWork,'..','outside')}, 'child')).hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal((await run('Read', {file_path:path.join(tmpWork,'x')}, 'child')).continue, true);
 });
 
 
@@ -336,15 +337,15 @@ test('서브에이전트 권한: 상속·상한·동적 하향·plan·비대화�
   assert.equal(restricted.mode, 'plan');
   parent.mode = 'bypass';
   assert.equal(restricted.mode,'acceptEdits');
-  const guard = new PathGuard(tmpHome);
+  const guard = new PathGuard(tmpWork);
   const opts = { signal: new AbortController().signal };
   for (const [mode,write,shell] of [['plan','deny','deny'],['default','deny','deny'],['acceptEdits','allow','deny'],['bypass','allow','allow']]) {
     parent.mode = mode;
     const check = makeCanUseTool({guard,state:childPermissionState(parent),queue:new PermissionQueue(),allowModeChange:false,write:()=>{}});
-    assert.equal((await check('Write',{file_path:path.join(tmpHome,'child.txt'),content:'x'},opts)).behavior,write);
+    assert.equal((await check('Write',{file_path:path.join(tmpWork,'child.txt'),content:'x'},opts)).behavior,write);
     assert.equal((await check('Bash',{command:'echo child'},opts)).behavior,shell);
-    assert.equal((await check('Write',{file_path:path.join(tmpHome,'..','outside')},opts)).behavior,'deny');
-    assert.equal((await check('Bash',{command:'echo rm -rf example'},opts)).behavior,'deny');
+    assert.equal((await check('Write',{file_path:path.join(tmpWork,'..','outside')},opts)).behavior,'deny');
+    assert.equal((await check('Bash',{command:'rm -rf example'},opts)).behavior,'deny');
   }
 });
 
@@ -357,14 +358,14 @@ test('부모·자식 승인 직렬화 및 대기 중 권한 하향·취소', asy
   const ready = new Promise((resolve)=>started=resolve);
   let asks=0;
   const ask = () => {asks++; started(); return new Promise((resolve)=>release=resolve);};
-  const deps={guard:new PathGuard(tmpHome),queue,ask,write:()=>{}};
+  const deps={guard:new PathGuard(tmpWork),queue,ask,write:()=>{}};
   const parent = makeCanUseTool({...deps,state});
   const child = makeCanUseTool({...deps,state:childPermissionState(state),allowModeChange:false});
   const opts={signal:new AbortController().signal};
-  const first=parent('Write',{file_path:path.join(tmpHome,'one')},opts);
+  const first=parent('Write',{file_path:path.join(tmpWork,'one')},opts);
   await ready;
   const abort=new AbortController();
-  const second=child('Write',{file_path:path.join(tmpHome,'two')},{signal:abort.signal});
+  const second=child('Write',{file_path:path.join(tmpWork,'two')},{signal:abort.signal});
   abort.abort();
   state.mode='plan';
   release('y');
@@ -380,15 +381,15 @@ test('fullbypass: 감독 확인·모든 승인·구조 제한·부모 상한', a
   assert.ok(!CYCLE_MODES.includes('fullbypass'));
   assert.throws(()=>newPermissionState('fullbypass'), /감독/);
   const state=newPermissionState('fullbypass',true);
-  const guard=new PathGuard(tmpHome);
+  const guard=new PathGuard(tmpWork);
   const check=makeCanUseTool({guard,state,write:()=>{}});
   const opts={signal:new AbortController().signal};
-  const outside=path.join(tmpHome,'..','full-outside.txt');
+  const outside=path.join(tmpWork,'..','full-outside.txt');
   assert.equal((await check('Write',{file_path:outside,content:'x'},opts)).behavior,'allow');
-  assert.equal((await check('Bash',{command:'echo rm -rf example'},opts)).behavior,'allow');
+  assert.equal((await check('Bash',{command:'rm -rf example'},opts)).behavior,'allow');
   assert.equal((await check('Agent',{subagent_type:'fork'},opts)).behavior,'deny');
   const hook=pathGuardHook(guard,state);
-  const event={hook_event_name:'PreToolUse',tool_name:'Write',tool_input:{file_path:outside},cwd:tmpHome};
+  const event={hook_event_name:'PreToolUse',tool_name:'Write',tool_input:{file_path:outside},cwd:tmpWork};
   assert.equal((await hook(event)).hookSpecificOutput.permissionDecision,'allow');
   assert.equal((await hook({...event,agent_id:'child',tool_name:'Agent'})).hookSpecificOutput.permissionDecision,'deny');
   state.supervised=false;
@@ -408,7 +409,7 @@ test('부모 예산은 서브에이전트 툴 사용 시에도 전체 잔여액 
   const { AgentSession } = await import('../dist/agent.js');
   const tracker=new CostTracker(undefined,2);
   tracker.ledger.costUsd=0.25;
-  const session=new AgentSession({apiKey:'test',model:'test',subagentTools:true,cwd:tmpHome,tracker,guard:new PathGuard(tmpHome),
+  const session=new AgentSession({apiKey:'test',model:'test',subagentTools:true,cwd:tmpWork,tracker,guard:new PathGuard(tmpWork),
     permState:newPermissionState(),sandbox:false,raw:true});
   try {assert.equal(session.buildOptions().maxBudgetUsd,1.75);}
   finally {await session.close();}

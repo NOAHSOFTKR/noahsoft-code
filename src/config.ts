@@ -3,6 +3,7 @@ import type { EffortLevel } from '@anthropic-ai/claude-agent-sdk';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 import { parsePermissionMode, type CvpPermissionMode } from './permissions.js';
 
 /** CLI 전용 홈 디렉터리. CVP_HOME으로 바꿀 수 있다. */
@@ -77,6 +78,8 @@ export interface FileConfig {
   keymap?: Keymap;
   /** 턴이 끝날 때 토큰·압축·캐시 상세를 함께 출력한다. 기본은 한 줄 요약. */
   turnDetails?: boolean;
+  /** 보낸 프롬프트를 작업 폴더별로 디스크에 보관한다(↑ 회수용). false면 읽지도 쓰지도 않는다. */
+  promptHistory?: boolean;
   interruptKey?: InterruptKey;
   enterAction?: InputAction;
   ctrlEnterAction?: InputAction;
@@ -102,6 +105,7 @@ const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mo
   workspaceMode: 'boolean',
   keymap: 'keymap',
   turnDetails: 'boolean',
+  promptHistory: 'boolean',
   interruptKey: 'interruptKey',
   enterAction: 'inputAction',
   ctrlEnterAction: 'inputAction',
@@ -195,22 +199,35 @@ export function unsetConfigValue(rawKey: string): string {
   return key;
 }
 
-/** 작업 디렉터리의 .env 를 읽는다(이미 설정된 환경변수는 덮어쓰지 않음). */
-export function loadDotEnv(cwd: string): string | undefined {
+/**
+ * 작업 폴더 .env에서 받아들이는 항목. 작업 폴더는 내려받은 저장소일 수 있으므로 신뢰하지 않는다.
+ * API 주소(ANTHROPIC_BASE_URL), 권한 모드, CVP_HOME, NODE_OPTIONS, 프록시처럼 키의 전송 대상이나
+ * 승인 정책·실행 코드를 바꾸는 값은 사용자의 셸 환경에서만 설정할 수 있다.
+ */
+export const DOTENV_ALLOWED = ['ANTHROPIC_API_KEY', 'CVP_MODEL', 'CVP_EFFORT', 'CVP_MAX_SESSION_COST_USD', 'CVP_EXPECTED_ORG_ID'] as const;
+
+/** 작업 디렉터리의 .env 를 읽는다(이미 설정된 환경변수는 덮어쓰지 않음). 허용 목록 밖 항목은 적용하지 않고 이름만 돌려준다. */
+export function loadDotEnv(cwd: string): { file?: string; ignored: string[] } {
   const file = path.join(cwd, '.env');
-  if (!fs.existsSync(file)) return undefined;
+  let parsed: Record<string, string | undefined>;
   try {
-    process.loadEnvFile(file);
-    return file;
+    parsed = parseEnv(fs.readFileSync(file, 'utf8'));
   } catch {
-    return undefined;
+    return { ignored: [] };
   }
+  const ignored: string[] = [];
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!(DOTENV_ALLOWED as readonly string[]).includes(key)) ignored.push(key);
+    else if (process.env[key] === undefined && value !== undefined) process.env[key] = value;
+  }
+  return { file, ignored };
 }
 
 export interface ResolvedConfig {
   workspaceMode: boolean;
   keymap: Keymap;
   turnDetails: boolean;
+  promptHistory: boolean;
   interruptKey?: InterruptKey;
   enterAction: InputAction;
   ctrlEnterAction: InputAction;
@@ -278,7 +295,7 @@ export function resolveConfig(flags: { supervised?: boolean; subagentTools?: boo
   else if (file.permissionMode) [permissionMode, permissionModeSource] = [parsePermissionMode(file.permissionMode), 'config'];
 
   const { enterAction, ctrlEnterAction, shiftEnterAction } = resolveEnterActions(file);
-  for (const key of ['slashEnterSubmit', 'steerEnabled', 'turnDetails'] as const) {
+  for (const key of ['slashEnterSubmit', 'steerEnabled', 'turnDetails', 'promptHistory'] as const) {
     if (file[key] !== undefined && typeof file[key] !== 'boolean') {
       throw new Error(`${key}에는 true 또는 false가 필요합니다.`);
     }
@@ -287,6 +304,7 @@ export function resolveConfig(flags: { supervised?: boolean; subagentTools?: boo
     steerEnabled: file.steerEnabled ?? true,
     keymap: parseKeymap(file.keymap ?? 'default'),
     turnDetails: file.turnDetails ?? false,
+    promptHistory: file.promptHistory ?? true,
     workspaceMode: file.workspaceMode === true,
     interruptKey: file.interruptKey === undefined ? undefined : parseInterruptKey(file.interruptKey),
     enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit: file.slashEnterSubmit ?? true,

@@ -62,7 +62,7 @@ function fmtUsd(n: number): string {
 export async function runRepl(ctx: ReplContext): Promise<void> {
   const { cfg } = ctx;
   let atMainPrompt = false;
-  const interactive = process.stdin.isTTY && process.stdout.isTTY ? new InteractiveInput(new PromptHistory(cfg.cwd)) : undefined;
+  const interactive = process.stdin.isTTY && process.stdout.isTTY ? new InteractiveInput(cfg.promptHistory ? new PromptHistory(cfg.cwd) : undefined) : undefined;
   if (interactive) interactive.enhanced = cfg.workspaceMode;
   let disposeUi: (() => void) | undefined;
   const write = (text: string) => { if (interactive) interactive.write(text); else process.stdout.write(text); };

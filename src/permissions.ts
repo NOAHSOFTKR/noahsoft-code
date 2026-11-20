@@ -1,4 +1,6 @@
 import { delegationInput, SUBAGENT_TOOLS } from './subagents.js';
+import { analyzeShell, isSensitivePath, type ShellVerdict } from './shell-policy.js';
+import { cvpHome } from './config.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import chalk from 'chalk';
@@ -62,26 +64,49 @@ export class PathGuard {
     const v = input[key];
     return typeof v === 'string' && v.trim() ? v : this.roots[0];
   }
+  /**
+   * 파일 도구가 실제로 닿는 모든 위치. Glob 패턴은 `path`와 별개로 절대 경로나 `..`을 담을 수 있으므로
+   * 패턴에서 와일드카드 앞의 고정된 부분도 대상에 포함한다.
+   */
+  targetsOf(toolName: string, input: Record<string, unknown>, cwd = this.roots[0]): string[] {
+    const target = this.targetOf(toolName, input);
+    if (!target) return [];
+    const targets = [path.resolve(cwd, target)];
+    const pattern = toolName === 'Glob' ? input.pattern : toolName === 'Grep' ? input.glob : undefined;
+    if (typeof pattern === 'string' && pattern) {
+      const parts = pattern.split(/[\\/]/);
+      const wild = parts.findIndex(part => /[*?[\]{}]/.test(part));
+      const fixed = (wild < 0 ? parts : parts.slice(0, wild)).join('/');
+      if (pattern.startsWith('~')) targets.push(path.parse(targets[0]).root);
+      else if (fixed) targets.push(path.resolve(targets[0], fixed));
+      else if (/^[\\/]/.test(pattern)) targets.push(path.parse(targets[0]).root);
+    }
+    return targets;
+  }
+  shellContext() {
+    return { cwd: this.roots[0], allows: (target: string) => this.allows(target), protectedDirs: [cvpHome()] };
+  }
 }
 
-const DANGEROUS_PATTERNS: RegExp[] = [
-  /\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+/,
-  /\bRemove-Item\b.*-Recurse/i,
-  /\b(del|erase)\s+\/[sq]/i,
-  /\brmdir\s+\/s/i,
-  /\bgit\s+(push\s+.*(--force|-f)\b|reset\s+--hard|clean\s+-[a-z]*f)/,
-  /\b(mkfs|fdisk|diskpart|format)\b/i,
-  /\bdd\s+if=/,
-  /\b(shutdown|reboot|Stop-Computer|Restart-Computer)\b/i,
-  /(curl|wget|iwr|Invoke-WebRequest)\b.*\|\s*(sh|bash|iex|Invoke-Expression)/i,
-  /\bchmod\s+-R\s+777\b/,
-  />\s*\/dev\/sd[a-z]/,
-  /\bsudo\b/,
-  /\bnpm\s+publish\b/,
-];
+/** CVP 자체 설정(권한 모드·MCP·예산 원장)은 어떤 모드에서도 모델이 파일 도구로 읽거나 바꿀 수 없다. */
+export function isProtectedPath(target: string): boolean {
+  return isInside(path.resolve(target), cvpHome());
+}
 
-export function isDangerousCommand(cmd: string): boolean {
-  return DANGEROUS_PATTERNS.some((re) => re.test(cmd));
+/** 자동 승인 모드에서도 매번 사용자에게 확인하는 대상: 자격 증명 파일 접근과 .git 내부 변경. */
+export function needsExplicitApproval(toolName: string, target: string): boolean {
+  return isSensitivePath(target) || (WRITE_TOOLS.has(toolName) && /(^|[\\/])\.git([\\/]|$)/.test(path.resolve(target)));
+}
+
+/** 위험 명령 여부. 판정은 shell-policy의 구조 분석을 따른다. */
+export function isDangerousCommand(cmd: string, tool: 'Bash' | 'PowerShell' = 'Bash'): boolean {
+  const cwd = process.cwd();
+  return analyzeShell(cmd, tool, { cwd, allows: (target) => isInside(target, cwd) }).risk === 'dangerous';
+}
+
+/** 승인 화면에 그대로 출력되는 모델 입력에서 화면을 조작할 수 있는 문자를 눈에 보이게 바꾼다. */
+export function visible(text: string): string {
+  return text.replace(/\x1b/g, '␛').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩]/g, '�');
 }
 
 export type Asker = (question: string, signal?: AbortSignal) => Promise<string>;
@@ -155,18 +180,18 @@ export function describeToolInput(toolName: string, input: Record<string, unknow
   switch (toolName) {
     case 'Bash':
     case 'PowerShell':
-      return `명령: ${String(input.command ?? '')}${input.description ? chalk.dim(`\n설명: ${input.description}`) : ''}`;
+      return `명령: ${visible(String(input.command ?? ''))}${input.description ? chalk.dim(`\n설명(모델이 작성): ${visible(String(input.description))}`) : ''}`;
     case 'Write':
-      return `파일: ${input.file_path}\n${chalk.dim(preview(String(input.content ?? ''), 600))}`;
+      return `파일: ${visible(String(input.file_path))}\n${chalk.dim(preview(visible(String(input.content ?? '')), 600))}`;
     case 'Edit':
       return (
-        `파일: ${input.file_path}\n` +
-        chalk.red(preview(String(input.old_string ?? '').replace(/^/gm, '- '), 500)) +
+        `파일: ${visible(String(input.file_path))}\n` +
+        chalk.red(preview(visible(String(input.old_string ?? '')).replace(/^/gm, '- '), 500)) +
         '\n' +
-        chalk.green(preview(String(input.new_string ?? '').replace(/^/gm, '+ '), 500))
+        chalk.green(preview(visible(String(input.new_string ?? '')).replace(/^/gm, '+ '), 500))
       );
     default:
-      return preview(JSON.stringify(input, null, 2), 600);
+      return preview(visible(JSON.stringify(input, null, 2)), 600);
   }
 }
 
@@ -195,11 +220,15 @@ export function pathGuardHook(guard: PathGuard, state?: PermissionState): HookCa
       if (state?.mode !== 'plan') return { continue: true };
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PLAN_DENY } };
     }
+    const targets = guard.targetsOf(input.tool_name, toolInput, input.cwd);
+    if (targets.some(isProtectedPath)) {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'CVP CLI 정책: CVP 설정 폴더는 파일 도구로 읽거나 바꿀 수 없습니다.' } };
+    }
     if (state?.mode === 'fullbypass') {
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: state.supervised ? 'allow' : 'deny', permissionDecisionReason: state.supervised ? 'CVP CLI: 감독하 fullbypass 자동 승인' : 'fullbypass 감독 확인이 필요합니다.' } };
     }
-    const target = guard.targetOf(input.tool_name, toolInput);
-    if (target && !guard.allows(target, input.cwd)) {
+    const target = targets.find(item => !guard.allows(item));
+    if (target) {
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
@@ -214,7 +243,7 @@ export function pathGuardHook(guard: PathGuard, state?: PermissionState): HookCa
     }
     // 런타임이 '읽기 전용'으로 분류해 자동 승인하는 명령(예: echo, ls)도 포함해
     // 모든 셸 명령과 파일 수정은 반드시 canUseTool(사용자 승인)을 거치게 한다.
-    if (mutating) {
+    if (mutating || targets.some(item => needsExplicitApproval(input.tool_name, item))) {
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
@@ -280,40 +309,49 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
     const externalMcp = isExternalMcpTool(toolName);
     if (externalMcp && deps.state.mode === 'plan') return { behavior: 'deny', message: PLAN_DENY };
     if (externalMcp && !deps.ask) return { behavior: 'deny', message: '외부 MCP 도구는 대화형 승인이 필요합니다.' };
+    const targets = deps.guard.targetsOf(toolName, input);
+    if (targets.some(isProtectedPath)) return { behavior: 'deny', message: 'CVP 설정 폴더는 파일 도구로 읽거나 바꿀 수 없습니다.' };
     if (!externalMcp && deps.state.mode === 'fullbypass') {
       return deps.state.supervised ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'fullbypass 감독 확인이 필요합니다.' };
     }
-    const target = deps.guard.targetOf(toolName, input);
-    if (target && !deps.guard.allows(target)) {
+    const target = targets.find(item => !deps.guard.allows(item));
+    if (target) {
       return { behavior: 'deny', message: `작업 디렉터리 밖 경로(${target})는 허용되지 않습니다.` };
     }
     const isShell = SHELL_TOOLS.has(toolName);
     const isWrite = WRITE_TOOLS.has(toolName);
     const command = isShell ? String(input.command ?? '') : '';
-    const dangerous = isShell && isDangerousCommand(command);
+    // 자동 승인은 구조를 끝까지 읽어 안전하다고 확인한 명령에만 적용한다. 확인하지 못하면 사용자에게 묻는다.
+    const shell: ShellVerdict = isShell ? analyzeShell(command, toolName as 'Bash' | 'PowerShell', deps.guard.shellContext()) : { risk: 'safe', reasons: [] };
+    const dangerous = shell.risk === 'dangerous';
+    const sensitive = targets.some(item => needsExplicitApproval(toolName, item));
 
     const mode = deps.state.mode;
     if ((isShell || isWrite) && mode === 'plan') return { behavior: 'deny', message: PLAN_DENY };
-    if (isWrite && (mode === 'acceptEdits' || mode === 'bypass')) return { behavior: 'allow', updatedInput: input };
-    if (isShell && !dangerous && mode === 'bypass') return { behavior: 'allow', updatedInput: input };
+    if (isWrite && !sensitive && (mode === 'acceptEdits' || mode === 'bypass')) return { behavior: 'allow', updatedInput: input };
+    if (isShell && shell.risk === 'safe' && mode === 'bypass') return { behavior: 'allow', updatedInput: input };
     if (isShell && !dangerous && deps.state.allowedCommands.has(command)) {
       return { behavior: 'allow', updatedInput: input };
     }
     if (!isShell && !isWrite) {
       // 읽기 도구가 SDK 기본 정책상 확인을 요구한 경우(예: 민감 파일) — 작업 디렉터리 안이면 허용
-      if (!deps.ask) return { behavior: 'allow', updatedInput: input };
+      if (!deps.ask && !sensitive) return { behavior: 'allow', updatedInput: input };
     }
     if (!deps.ask) {
       return {
         behavior: 'deny',
         message: dangerous
-          ? '위험 명령으로 분류되어 승인이 필요하지만, 비대화형 실행이라 승인을 받을 수 없어 거부했습니다.'
+          ? `위험 명령으로 분류되어 승인이 필요하지만, 비대화형 실행이라 승인을 받을 수 없어 거부했습니다. (${shell.reasons.join('; ')})`
+          : sensitive ? '자격 증명 파일 접근이나 .git 내부 변경은 승인이 필요하지만, 비대화형 실행이라 승인을 받을 수 없어 거부했습니다.'
+          : shell.risk === 'review' && mode === 'bypass' ? `안전을 정적으로 확인할 수 없는 명령이라 승인이 필요하지만, 비대화형 실행이라 거부했습니다. (${shell.reasons.join('; ')})`
           : '비대화형 실행에서는 파일 수정/명령 실행 승인을 받을 수 없어 거부했습니다. 대화형 모드(cvp)에서 실행하거나 --permission-mode 를 지정하세요.',
       };
     }
 
     deps.beforePrompt?.();
-    const title = opts.title ?? `${toolName} 실행 요청`;
+    // SDK 내장 explorer/reviewer의 요청도 이 콜백을 거친다. 누가 요청했는지 밝히고, 그 요청으로 부모의 모드를 올리지 않는다.
+    const fromSubagent = typeof opts.agentID === 'string' && opts.agentID.length > 0;
+    const title = (fromSubagent ? '[서브에이전트 요청] ' : '') + visible(opts.title ?? `${toolName} 실행 요청`);
     write(
       '\n' +
         (dangerous ? chalk.bgRed.white.bold(' 위험 ') + ' ' : chalk.yellow.bold('? ')) +
@@ -321,15 +359,17 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
         '\n' +
         describeToolInput(toolName, input).replace(/^/gm, '  ') +
         '\n' +
-        (opts.decisionReason ? chalk.dim(`  사유: ${opts.decisionReason}\n`) : '') +
+        (shell.reasons.length ? (dangerous ? chalk.red : chalk.yellow)(`  확인 필요: ${shell.reasons.map(visible).join(' · ')}\n`) : '') +
+        (sensitive ? chalk.yellow('  확인 필요: 자격 증명 파일이거나 .git 내부입니다. 자동 승인 모드에서도 매번 확인합니다.\n') : '') +
+        (opts.decisionReason ? chalk.dim(`  사유: ${visible(opts.decisionReason)}\n`) : '') +
         (isShell ? chalk.dim('  ※ 셸 명령은 작업 디렉터리 격리가 적용되지 않습니다(샌드박스 비활성 시).\n') : ''),
     );
-    const always = dangerous ? '' : isShell ? ' / a=이 명령 세션 동안 허용' : isWrite && deps.allowModeChange !== false ? ' / a=편집 자동승인 모드로 전환' : '';
+    const always = dangerous || sensitive ? '' : isShell ? ' / a=이 명령 세션 동안 허용' : isWrite && deps.allowModeChange !== false && !fromSubagent ? ' / a=편집 자동승인 모드로 전환' : '';
     for (;;) {
       if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
       const ans = (await deps.ask(chalk.bold(`  허용할까요? [y=허용 / n=거부${always}] `), opts.signal)).trim().toLowerCase();
       if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
-      if (target && !deps.guard.allows(target)) return { behavior: 'deny', message: '승인 대기 중 경로가 변경되어 거부했습니다.' };
+      if (deps.guard.targetsOf(toolName, input).some(item => !deps.guard.allows(item) || isProtectedPath(item))) return { behavior: 'deny', message: '승인 대기 중 경로가 변경되어 거부했습니다.' };
       if ((isShell || isWrite || externalMcp) && deps.state.mode === 'plan') return { behavior: 'deny', message: PLAN_DENY };
       if (ans === 'y' || ans === 'yes') return { behavior: 'allow', updatedInput: input };
       if (ans === 'a' && always) {

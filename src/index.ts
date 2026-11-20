@@ -11,6 +11,7 @@ import {
   agentConfigDir,
   configPath,
   loadDotEnv,
+  DOTENV_ALLOWED,
   loadFileConfig,
   resolveConfig,
   setConfigValue,
@@ -37,7 +38,7 @@ ${chalk.bold('사용법')}
   cvp profile list | show <name> | delete <name>
   cvp profile run <name>            저장 설정으로 실행 (명령행 옵션으로 덮어쓰기)
   cvp mcp add|list|remove|header-env 외부 MCP 서버 관리
-  cvp config set <key> <value>     설정 저장 (effort, model, maxSessionCostUsd, permissionMode, sandbox, additionalDirectories, expectedOrgId, enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit, steerEnabled, interruptKey, keymap, turnDetails)
+  cvp config set <key> <value>     설정 저장 (effort, model, maxSessionCostUsd, permissionMode, sandbox, additionalDirectories, expectedOrgId, enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit, steerEnabled, interruptKey, keymap, turnDetails, promptHistory)
   cvp config get [key] | unset <key> | path
 
 ${chalk.bold('옵션')}
@@ -341,7 +342,11 @@ async function main(): Promise<void> {
     catch { fail(`작업 디렉터리가 없습니다: ${cwd}`); }
     process.chdir(cwd);
   }
-  loadDotEnv(process.cwd());
+  const dotenv = loadDotEnv(process.cwd());
+  if (dotenv.ignored.length) {
+    process.stderr.write(ui.warn(`⚠ 작업 폴더 .env의 다음 항목은 보안상 적용하지 않았습니다: ${dotenv.ignored.slice(0, 12).map(name => name.replace(/[^\w.-]/g, '?')).join(', ')}${dotenv.ignored.length > 12 ? ' …' : ''}\n`) +
+      ui.dim(`  .env에서는 ${DOTENV_ALLOWED.join(', ')}만 읽습니다. 나머지는 셸 환경변수나 cvp config로 설정하세요.\n`));
+  }
   // Agent SDK의 세션 함수(listSessions 등)가 CLI 전용 설정 디렉터리를 보도록 설정
   process.env.CLAUDE_CONFIG_DIR = agentConfigDir();
   fs.mkdirSync(agentConfigDir(), { recursive: true });

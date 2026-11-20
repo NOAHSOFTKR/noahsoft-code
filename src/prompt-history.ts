@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { cvpHome } from './config.js';
+import { redactSecrets } from './auth.js';
 
 export const PROMPT_HISTORY_LIMIT = 100;
 const MAX_BYTES = 1024 * 1024;
@@ -28,7 +29,9 @@ export class PromptHistory {
     }
   }
 
-  append(prompt: string): void {
+  append(original: string): void {
+    // The file outlives the session, so key-shaped values typed into a prompt are never written to it.
+    const prompt = redactSecrets(original, process.env.ANTHROPIC_API_KEY);
     const entries = this.load();
     if (entries.at(-1) === prompt) return;
     const latest = JSON.stringify(prompt);

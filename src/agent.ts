@@ -6,7 +6,7 @@ import { BackgroundTasks } from './background-tasks.js';
 import { TodoList, todoServer } from './todos.js';
 import { AgentTools } from './agent-tools.js';
 import { subagentDefinitions } from './subagents.js';
-import { buildAgentEnv } from './auth.js';
+import { buildAgentEnv, redactSecrets } from './auth.js';
 import { loadMcpServers } from './mcp.js';
 import { CostTracker, type SdkModelUsage } from './cost.js';
 import { classifyAgentError } from './errors.js';
@@ -150,7 +150,9 @@ export class AgentSession {
   lastText = '';
 
   constructor(private o: AgentSessionOptions) {
-    this.out = o.out ?? ((s) => process.stdout.write(s));
+    const emit = o.out ?? ((s: string) => process.stdout.write(s));
+    // 모델이 키를 그대로 되풀이해도 화면과 기록에는 가린 값만 남긴다(한 번에 출력되는 범위 안에서).
+    this.out = (s) => { emit(s.includes(o.apiKey) ? redactSecrets(s, o.apiKey) : s); };
     this.spinner = new Spinner(o.out ? { isTTY: false } as NodeJS.WriteStream : process.stdout);
     this.md = new MarkdownStream(this.out, o.raw);
     this.activeModel = o.model;

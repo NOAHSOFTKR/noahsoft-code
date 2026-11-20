@@ -39,6 +39,8 @@ cvp
 
 `.env.example`을 `.env`로 복사하거나(작업 디렉터리의 `.env`를 자동으로 읽음) 셸에서 설정합니다.
 
+작업 폴더는 내려받은 저장소일 수 있으므로 `.env`에서는 `ANTHROPIC_API_KEY`, `CVP_MODEL`, `CVP_EFFORT`, `CVP_MAX_SESSION_COST_USD`, `CVP_EXPECTED_ORG_ID`만 읽습니다. `ANTHROPIC_BASE_URL`, `CVP_PERMISSION_MODE`, `CVP_HOME`, `NODE_OPTIONS`, 프록시 등 그 밖의 항목은 적용하지 않고 시작할 때 이름을 경고로 알려 줍니다. 이런 값은 셸 환경변수나 `cvp config`로 설정하세요. 셸에 이미 있는 값은 `.env`가 덮어쓰지 않습니다.
+
 | 변수 | 설명 |
 |---|---|
 | `ANTHROPIC_API_KEY` | **필수.** Console(platform.claude.com)에서 발급한 CVP 조직의 API 키 (`sk-ant-api…`) |
@@ -236,6 +238,26 @@ Bracketed Paste를 지원하는 터미널에서는 여러 줄 붙여넣기를 �
 - 위험 패턴: `rm -rf`, `git push --force`, `git reset --hard`, `Remove-Item -Recurse`, `sudo`, `curl … | sh` 등
 - `-p` 비대화형(stdin이 TTY가 아님)에서는 승인을 받을 수 없으므로, `default`와 `acceptEdits`에서 승인이 필요한 작업은 거부됩니다. 자동화에는 `--permission-mode bypass`를 명시하세요. 이때도 위험 명령은 거부됩니다.
 - 작업 디렉터리 밖을 허용하려면 `cvp config set additionalDirectories <dir1,dir2>`
+
+**셸 명령 분류**
+
+셸 명령은 실행 전에 구조를 분석해 세 가지로 나눕니다. 따옴표·이스케이프, `;`·`&&`·`|`·서브셸, 명령 치환, 리디렉션, `env`·`timeout`·`xargs` 같은 래퍼, `bash -c`·`powershell -Command` 안의 스크립트까지 풀어서 실제로 실행될 프로그램과 인자를 봅니다.
+
+| 분류 | 예 | `bypass`에서 | `-p` 비대화형 `bypass`에서 |
+|---|---|---|---|
+| 안전 | `npm test`, `git status`, 작업 폴더 안 파일 조작 | 자동 승인 | 실행 |
+| 확인 필요 | `python -c …`, `eval`, `$CMD`, heredoc, 작업 폴더 밖 경로·`cd ..`, `.env`·키 파일, `.git` 내부 쓰기 | 승인 요청 | 거부 |
+| 위험 | `rm -rf`, `git reset --hard`, 강제 push, `curl … \| sh`, `sudo`, 디스크·게시 명령 | 승인 요청(`a` 없음) | 거부 |
+
+구조를 끝까지 읽지 못한 명령은 안전이 아니라 "확인 필요"로 분류합니다. 승인 화면에는 분류 이유가 표시되고, 화면을 조작할 수 있는 제어 문자는 보이는 기호로 바뀝니다. 이 분류는 격리가 아닙니다. 자동 승인된 `npm test`나 `node script.js`가 내부에서 하는 일은 분석 대상이 아니므로, 신뢰하지 않는 저장소에서는 `bypass`를 쓰지 마세요.
+
+**항상 확인하거나 막는 대상**
+
+- 자격 증명 파일(`.env`, `.env.*`, `*.pem`, `id_rsa`, `.npmrc` 등)의 읽기·수정과 `.git` 내부 수정은 `acceptEdits`·`bypass`에서도 매번 승인을 요청하고, 비대화형에서는 거부합니다. `.env.example`은 해당하지 않습니다.
+- CVP 설정 폴더(`~/.cvp`, `CVP_HOME`)는 `fullbypass`를 포함한 모든 모드에서 파일 도구로 읽거나 바꿀 수 없습니다.
+- Glob·Grep의 패턴이 절대 경로나 `..`으로 작업 폴더 밖을 가리키면 `path`와 같은 기준으로 거부합니다.
+- 모델이 실행하는 셸 명령과 MCP stdio 서버의 환경에서는 API 키를 제거합니다(SDK `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`). 런타임 자체는 기존과 같이 `ANTHROPIC_API_KEY`로 인증합니다.
+- 프롬프트 기록(`~/.cvp/prompt-history`)에는 API 키 모양의 값을 가려서 저장합니다. `cvp config set promptHistory false`로 기록을 끌 수 있습니다.
 
 **격리 수준 구분**
 

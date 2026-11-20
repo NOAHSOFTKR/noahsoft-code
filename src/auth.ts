@@ -14,6 +14,14 @@ export function maskKey(key: string): string {
   return `${key.slice(0, 14)}…${key.slice(-4)}`;
 }
 
+const SECRET_SHAPES = /\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})/g;
+
+/** 디스크에 남기거나 화면에 다시 보여 주는 문자열에서 API 키 모양의 값을 가린다. */
+export function redactSecrets(text: string, apiKey?: string): string {
+  const withoutKey = apiKey && apiKey.length >= 16 ? text.split(apiKey).join(maskKey(apiKey)) : text;
+  return withoutKey.replace(SECRET_SHAPES, match => `${match.slice(0, match.startsWith('sk-ant-') ? 10 : 4)}…[REDACTED]`);
+}
+
 /**
  * ANTHROPIC_API_KEY 의 형식만 검사한다(네트워크 호출 없음).
  * Console API 키는 `sk-ant-api` 로 시작한다. 구독(claude.ai) OAuth 토큰(`sk-ant-oat`)과
@@ -97,5 +105,7 @@ export function buildAgentEnv(apiKey: string): Record<string, string | undefined
   env.CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS = '1';
   env.CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH = '1';
   env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = '3';
+  // 런타임만 API 키를 갖는다. 모델이 실행하는 셸 명령·MCP stdio 서버의 환경에서는 SDK가 자격 증명을 지운다.
+  env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
   return env;
 }
