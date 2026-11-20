@@ -8,7 +8,7 @@ import { listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { AgentSession } from './agent.js';
 import { maskKey } from './auth.js';
 import { BudgetExceededError, CostTracker, loadLedger } from './cost.js';
-import { loadFileConfig, resolveEnterActions, setConfigValue, type ResolvedConfig } from './config.js';
+import { LIVE_SETTINGS, loadFileConfig, resolveEnterActions, setConfigValue, type LiveSetting, type ResolvedConfig } from './config.js';
 import { apiClient, listModels, probeModel } from './models.js';
 import { CYCLE_MODES, MODE_INFO, newPermissionState, parsePermissionMode, PathGuard, PERMISSION_MODES, type CvpPermissionMode } from './permissions.js';
 import { ui } from './render.js';
@@ -22,17 +22,6 @@ export interface ReplContext {
   raw: boolean;
 }
 
-const LIVE_SETTINGS = {
-  keymap: 'default | legacy',
-  enterAction: 'newline | queue | interrupt | steer',
-  ctrlEnterAction: 'newline | queue | interrupt | steer',
-  shiftEnterAction: 'newline | queue | interrupt | steer',
-  slashEnterSubmit: 'true | false',
-  steerEnabled: 'true | false',
-  interruptKey: 'ctrl+g | ctrl+k | ctrl+u',
-  turnDetails: 'true | false',
-} as const;
-type LiveSetting = keyof typeof LIVE_SETTINGS;
 
 const HELP = `
 ${chalk.bold('내부 명령어')}
@@ -91,9 +80,9 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
   const configure = (arg: string) => {
     const tokens = arg.trim().split(/\s+/).filter(Boolean);
     if (!tokens.length) {
-      write('현재 입력 설정 · /config set <항목> <값>\n' +
+      write('현재 입력 설정 · /config set <항목> <값> · Tab으로 항목과 값 자동완성\n' +
         (Object.keys(LIVE_SETTINGS) as LiveSetting[]).map(key =>
-          `  ${key} = ${cfg[key] ?? '(없음)'} (${LIVE_SETTINGS[key]})`).join('\n') + '\n' +
+          `  ${key} = ${cfg[key] ?? '(없음)'} (${LIVE_SETTINGS[key].join(' | ')})`).join('\n') + '\n' +
         (cfg.keymap === 'legacy' ? '  legacy 키 배치: Esc는 작업을 중단하지 않아요. Ctrl+C로 중단하세요.\n' : '  Esc는 현재 작업만 중단하고 대기 요청은 유지해요.\n') +
         (!cfg.steerEnabled ? '  Steer가 꺼져 있어 Ctrl+Enter는 일반 전송으로 동작해요.\n' : ''));
       return;

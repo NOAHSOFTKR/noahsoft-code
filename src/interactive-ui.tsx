@@ -108,6 +108,15 @@ export class InteractiveInput extends EventEmitter {
       }
       return true;
     }
+    const staged = palette.kind === 'argument' && palette.prefix !== undefined;
+    // Staged arguments (/config set <key> <value>) fill one token at a time and never submit a partial command.
+    if (staged && selected && (key.tab || (key.return && key.eventType !== 'repeat' && (palette.more || this.slashFocus === selected.value)))) {
+      const filled = `/${palette.command.name} ${palette.prefix}${selected.value}`;
+      if (palette.more) this.fillCommand(filled + ' ');
+      else if (key.tab) this.fillCommand(filled, selected.value);
+      else { this.fillCommand(filled); this.submit(); }
+      return true;
+    }
     if (key.tab && selected) {
       if (palette.kind === 'commands') this.fillCommand(selectSlashCommand(selected.value));
       else this.fillCommand(`/${palette.command.name} ${selected.value}`, selected.value);

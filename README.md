@@ -162,7 +162,7 @@ cvp config set slashEnterSubmit true
 
 `slashEnterSubmit false`로 설정하면 슬래시 명령에도 Enter의 지정 동작을 적용합니다. 전송할 수 있도록 Enter 계열 키 중 적어도 하나는 `queue`, `interrupt`, `steer` 중 하나여야 합니다. 변경은 다음 실행부터 적용하며 `cvp config unset <설정키>`로 각 기본값을 복원합니다.
 
-CVP 실행 중에는 `/config` 또는 `/setting`으로 현재 입력 설정과 허용 값을 확인합니다. 예를 들어 `/config set ctrlEnterAction steer` 또는 `/config set steerEnabled false`로 저장한 설정은 즉시 적용됩니다. `keymap`, Enter 계열 동작, `slashEnterSubmit`, `steerEnabled`, `interruptKey`, `turnDetails`를 실행 중에 바꿀 수 있습니다. `steerEnabled=false`이면 Alt+S로 지시를 보내지 않고, Ctrl+Enter는 일반 전송(작업 중이면 대기열)으로 동작합니다. 다시 켜면 저장된 Ctrl+Enter 동작이 적용됩니다.
+CVP 실행 중에는 `/config` 또는 `/setting`으로 현재 입력 설정과 허용 값을 확인합니다. 예를 들어 `/config set ctrlEnterAction steer` 또는 `/config set steerEnabled false`로 저장한 설정은 즉시 적용됩니다. `/config ` 뒤에서 Tab을 누르면 `set` → 설정 항목 → 허용 값 순서로 자동완성하며, ↑↓로 후보를 고를 수 있습니다. `keymap`, Enter 계열 동작, `slashEnterSubmit`, `steerEnabled`, `interruptKey`, `turnDetails`를 실행 중에 바꿀 수 있습니다. `steerEnabled=false`이면 Alt+S로 지시를 보내지 않고, Ctrl+Enter는 일반 전송(작업 중이면 대기열)으로 동작합니다. 다시 켜면 저장된 Ctrl+Enter 동작이 적용됩니다.
 
 Windows Terminal 세션에서는 시작할 때 키보드 확장 모드를 바로 켜서 Enter, Ctrl+Enter, Shift+Enter를 구분합니다. 다른 터미널에서는 지원 여부를 자동 감지합니다. 이전에 Enter 계열 키 설정을 저장했다면 위의 명령으로 새 배치를 적용할 수 있습니다.
 

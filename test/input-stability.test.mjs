@@ -323,3 +323,47 @@ test('E2E budget: the hard limit blocks, shows how to recover, and /budget resum
     fs.rmSync(ws.base, { recursive: true, force: true });
   }
 });
+
+test('Tab completes /config and /setting one token at a time: set, key, value', async () => {
+  const ui = new InteractiveInput();
+  const tab = { tab: true };
+  const labels = () => ui.commandPalette.choices.map(choice => choice.value);
+  ui.insert('/conf'); ui.key('', tab);
+  assert.equal(ui.draft, '/config ');
+  assert.deepEqual(labels(), ['set']);
+  ui.key('', tab);
+  assert.equal(ui.draft, '/config set ');
+  assert.deepEqual(labels(), ['keymap', 'enterAction', 'ctrlEnterAction', 'shiftEnterAction', 'slashEnterSubmit', 'steerEnabled', 'interruptKey', 'turnDetails']);
+  // Prefix matches come first, then substring matches; case does not matter.
+  ui.insert('ENTER');
+  assert.deepEqual(labels(), ['enterAction', 'ctrlEnterAction', 'shiftEnterAction', 'slashEnterSubmit']);
+  ui.key('', { downArrow: true }); ui.key('', tab);
+  assert.equal(ui.draft, '/config set ctrlEnterAction ');
+  assert.deepEqual(labels(), ['newline', 'queue', 'interrupt', 'steer']);
+  ui.insert('q'); ui.key('', tab);
+  assert.equal(ui.draft, '/config set ctrlEnterAction queue');
+  assert.deepEqual(ui.queue, [], 'Tab never submits');
+  let received;
+  ui.onConfigCommand = arg => { received = arg; };
+  ui.key('', enter);
+  assert.equal(received, 'set ctrlEnterAction queue');
+  assert.equal(ui.draft, '');
+
+  // Enter on an unfinished command fills the next token instead of running it.
+  ui.insert('/setting set turn'); ui.key('', enter);
+  assert.equal(ui.draft, '/setting set turnDetails ');
+  assert.deepEqual(labels(), ['true', 'false']);
+  ui.key('', { downArrow: true }); ui.key('', enter);
+  assert.equal(received, 'set turnDetails false');
+
+  // Nothing is offered for unknown keys or extra tokens, and typed text is submitted untouched.
+  ui.insert('/config set nope ');
+  assert.deepEqual(labels(), []);
+  ui.key('', tab);
+  assert.equal(ui.draft, '/config set nope ');
+  ui.insert('x y');
+  assert.deepEqual(labels(), []);
+  ui.key('', enter);
+  assert.equal(received, 'set nope x y');
+  ui.close();
+});

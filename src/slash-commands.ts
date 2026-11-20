@@ -1,4 +1,35 @@
+import { LIVE_SETTINGS, type LiveSetting } from './config.js';
 import { MODE_INFO, PERMISSION_MODES } from './permissions.js';
+
+const SETTING_HELP: Record<LiveSetting, string> = {
+  keymap: '키 배치 기본값 (legacy: Enter 줄바꿈)',
+  enterAction: 'Enter 동작',
+  ctrlEnterAction: 'Ctrl+Enter 동작',
+  shiftEnterAction: 'Shift+Enter 동작',
+  slashEnterSubmit: '한 줄 /명령은 Enter로 바로 실행',
+  steerEnabled: '작업 중 지시 추가(Steer) 사용',
+  interruptKey: '중단 후 전송 키',
+  turnDetails: '턴 종료 시 토큰·압축·캐시 상세 출력',
+};
+const VALUE_HELP: Record<string, string> = {
+  newline: '줄바꿈', queue: '전송(작업 중이면 대기열)', interrupt: '중단 후 전송', steer: '작업 중 Steer, 대기 중 전송',
+  default: 'Enter 전송 · Shift+Enter 줄바꿈 · Esc 중단', legacy: 'Enter 줄바꿈 · Ctrl+Enter 전송 · Shift+Enter 중단 후 전송',
+};
+
+/** `/config` 인자를 단계별로 완성한다: set → 항목 → 값. */
+function settingChoices(arg: string): { prefix: string; query: string; more: boolean; choices: SlashChoice[] } {
+  const tokens = arg.trimStart().split(/[ \t]+/);
+  const query = tokens.pop() ?? '';
+  const prefix = tokens.length ? tokens.join(' ') + ' ' : '';
+  if (!tokens.length) return { prefix, query, more: true, choices: [{ value: 'set', label: 'set', description: '설정 항목 변경' }] };
+  if (tokens[0].toLowerCase() !== 'set' || tokens.length > 2) return { prefix, query, more: false, choices: [] };
+  if (tokens.length === 1) {
+    return { prefix, query, more: true, choices: (Object.keys(LIVE_SETTINGS) as LiveSetting[])
+      .map(key => ({ value: key, label: key, description: SETTING_HELP[key] })) };
+  }
+  const values: readonly string[] = Object.hasOwn(LIVE_SETTINGS, tokens[1]) ? LIVE_SETTINGS[tokens[1] as LiveSetting] : [];
+  return { prefix, query, more: false, choices: values.map(value => ({ value, label: value, description: VALUE_HELP[value] })) };
+}
 
 export interface SlashChoice {
   value: string;
@@ -9,7 +40,7 @@ export interface SlashChoice {
 interface SlashArgument {
   name: string;
   help: string;
-  kind: 'mode' | 'model' | 'task' | 'text';
+  kind: 'mode' | 'model' | 'task' | 'text' | 'setting';
   required?: boolean;
   multiple?: boolean;
 }
@@ -31,7 +62,7 @@ const modeArgument: SlashArgument = { name: '권한 모드', help: '적용할 �
 const commands: SlashCommand[] = [
   ...['config', 'setting'].map((name): SlashCommand => ({
     name, description: '입력 설정 보기 또는 변경',
-    argument: { name: '설정 항목과 값', help: 'set <항목> <값> · 예: set steerEnabled false', kind: 'text' },
+    argument: { name: '설정 항목과 값', help: 'set <항목> <값> · 예: set steerEnabled false', kind: 'setting' },
   })),
   { name: 'help', description: '사용할 수 있는 명령과 입력 키 보기' },
   { name: 'status', description: '상세 상태 패널 열기 또는 닫기' },
@@ -67,6 +98,10 @@ type Palette = {
   argument: SlashArgument;
   query: string;
   choices: SlashChoice[];
+  /** Tokens already typed before the one being completed, kept when a choice is filled in. */
+  prefix?: string;
+  /** Another argument follows the completed one. */
+  more?: boolean;
 };
 
 export function slashPalette(draft: string, models: readonly string[], tasks: () => SlashChoice[]): Palette | undefined {
@@ -83,6 +118,15 @@ export function slashPalette(draft: string, models: readonly string[], tasks: ()
   }
   if (!command?.argument) return;
   const argument = command.argument;
+  if (argument.kind === 'setting') {
+    const staged = settingChoices(arg);
+    const typed = staged.query.toLowerCase();
+    const matches = (start: boolean) => staged.choices.filter(item => {
+      const value = item.value.toLowerCase();
+      return value.includes(typed) && value.startsWith(typed) === start;
+    });
+    return { kind: 'argument', command, argument, query: typed, prefix: staged.prefix, more: staged.more, choices: [...matches(true), ...matches(false)] };
+  }
   let choices: SlashChoice[];
   switch (argument.kind) {
     case 'mode':

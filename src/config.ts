@@ -50,6 +50,21 @@ export function resolveEnterActions(file: FileConfig): EnterActions {
 
 export type InterruptKey = 'ctrl+g' | 'ctrl+k' | 'ctrl+u';
 
+const INPUT_ACTIONS = ['newline', 'queue', 'interrupt', 'steer'] as const;
+const BOOLEANS = ['true', 'false'] as const;
+/** 실행 중 `/config set`으로 바꿀 수 있는 항목과 허용 값. 자동완성과 안내에 함께 쓴다. */
+export const LIVE_SETTINGS = {
+  keymap: ['default', 'legacy'],
+  enterAction: INPUT_ACTIONS,
+  ctrlEnterAction: INPUT_ACTIONS,
+  shiftEnterAction: INPUT_ACTIONS,
+  slashEnterSubmit: BOOLEANS,
+  steerEnabled: BOOLEANS,
+  interruptKey: ['ctrl+g', 'ctrl+k', 'ctrl+u'],
+  turnDetails: BOOLEANS,
+} as const satisfies Partial<Record<keyof FileConfig, readonly string[]>>;
+export type LiveSetting = keyof typeof LIVE_SETTINGS;
+
 function parseInterruptKey(value: unknown): InterruptKey {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
   if (normalized === 'ctrl+g' || normalized === 'ctrl+k' || normalized === 'ctrl+u') return normalized;
