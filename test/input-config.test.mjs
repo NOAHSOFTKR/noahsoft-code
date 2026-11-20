@@ -13,7 +13,7 @@ test('Enter key actions: defaults, persisted customization and invalid configura
   assert.equal(resolveConfig({}).workspaceMode, true);
   setConfigValue('workspaceMode','false');
   assert.equal(resolveConfig({}).workspaceMode, false);
-  assert.deepEqual([cfg.enterAction,cfg.ctrlEnterAction,cfg.shiftEnterAction,cfg.slashEnterSubmit],['newline','queue','interrupt',true]);
+  assert.deepEqual([cfg.enterAction,cfg.ctrlEnterAction,cfg.shiftEnterAction,cfg.slashEnterSubmit],['queue','steer','newline',true]);
   setConfigValue('enterAction','queue');setConfigValue('ctrlEnterAction','interrupt');setConfigValue('shiftEnterAction','newline');setConfigValue('slashEnterSubmit','false');
   cfg=resolveConfig({});
   assert.deepEqual([cfg.enterAction,cfg.ctrlEnterAction,cfg.shiftEnterAction,cfg.slashEnterSubmit],['queue','interrupt','newline',false]);
@@ -21,7 +21,7 @@ test('Enter key actions: defaults, persisted customization and invalid configura
   assert.throws(()=>setConfigValue('slashEnterSubmit','yes'),/true/);
   saveFileConfig({enterAction:'newline',ctrlEnterAction:'newline',shiftEnterAction:'newline'});
   assert.throws(()=>resolveConfig({}),/적어도 하나/);
-  unsetConfigValue('ctrlEnterAction');assert.equal(resolveConfig({}).ctrlEnterAction,'queue');
+  unsetConfigValue('ctrlEnterAction');assert.equal(resolveConfig({}).ctrlEnterAction,'steer');
   saveFileConfig({enterAction:'invalid'});assert.throws(()=>resolveConfig({}),/newline/);
   saveFileConfig({slashEnterSubmit:'false'});assert.throws(()=>resolveConfig({}),/true/);
  }finally{if(saved===undefined)delete process.env.CVP_HOME;else process.env.CVP_HOME=saved;fs.rmSync(ws.base,{recursive:true,force:true});}

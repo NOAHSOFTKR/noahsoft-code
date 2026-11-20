@@ -22,6 +22,15 @@ export interface ReplContext {
   raw: boolean;
 }
 
+const LIVE_SETTINGS = {
+  enterAction: 'newline | queue | interrupt | steer',
+  ctrlEnterAction: 'newline | queue | interrupt | steer',
+  shiftEnterAction: 'newline | queue | interrupt | steer',
+  slashEnterSubmit: 'true | false',
+  steerEnabled: 'true | false',
+} as const;
+type LiveSetting = keyof typeof LIVE_SETTINGS;
+
 const HELP = `
 ${chalk.bold('내부 명령어')}
   /help              명령어 안내 (작업 중 Alt+S: 현재 작업에 지시 추가)
@@ -29,22 +38,23 @@ ${chalk.bold('내부 명령어')}
   /model [id]        현재 모델 조회 / 모델 변경(실제 API 호출로 권한 검증 후 적용)
   /mode [모드]       권한 모드 조회 / 변경 (default | acceptEdits | plan | bypass | fullbypass)
   /models            조회 가능한 모델 목록(GET /v1/models)
+  /config, /setting  입력 설정 보기 및 즉시 변경
   /status            상태 패널 표시·숨기기 (파이프에서는 상태 출력)
   /usage             토큰 사용량 및 예상 비용
   /context /autocompact /cache  압축 여유·캐시 추정 상태
   /compact [지침]    현재 대화 수동 요약·압축
   /todos             에이전트 할 일과 진행도
   /tasks             백그라운드 작업 목록
-  /task <id> /stop <id>  작업 상태·결과 조회 / 중단
+  /task <id> [id ...] /stop <id>  작업 상태·결과 조회 / 중단
   /clear             현재 대화 초기화(새 세션 시작)
   /sessions          저장된 세션 목록
   /resume [번호|ID]  이전 세션 재개
   /exit              CLI 종료
 
 ${chalk.bold('입력')}
-  기본 Enter: 줄바꿈 · Ctrl+Enter: 대기 전송 · Shift+Enter: 중단 후 전송 (TTY)
+  기본 Enter: 전송/대기열 · Ctrl+Enter: 작업 중 Steer, 대기 중 전송 · Shift+Enter: 줄바꿈 (TTY)
   추가 끼어들기 키: cvp config set interruptKey ctrl+g (ctrl+k, ctrl+u 가능)
-  cvp config set enterAction/ctrlEnterAction/shiftEnterAction 으로 변경 · 한 줄 /명령은 Enter 실행\n  줄 끝 \\ 연결 입력은 파이프에서 유지, Shift+Tab 으로 권한 모드 전환(default → acceptEdits → plan)
+  /config set enterAction/ctrlEnterAction/shiftEnterAction/steerEnabled <값> 으로 즉시 변경 · 한 줄 /명령은 Enter 실행\n  줄 끝 \\ 연결 입력은 파이프에서 유지, Shift+Tab 으로 권한 모드 전환(default → acceptEdits → plan)
   Ctrl+C 로 실행 중단, 대기 중 Ctrl+C 두 번 또는 Ctrl+D 로 종료
 `;
 
@@ -59,6 +69,44 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
   if (interactive) interactive.enhanced = cfg.workspaceMode;
   let disposeUi: (() => void) | undefined;
   const write = (text: string) => { if (interactive) interactive.write(text); else process.stdout.write(text); };
+  const applyInputSettings = () => {
+    if (!interactive) return;
+    interactive.enterAction = cfg.enterAction;
+    interactive.ctrlEnterAction = cfg.ctrlEnterAction;
+    interactive.shiftEnterAction = cfg.shiftEnterAction;
+    interactive.slashEnterSubmit = cfg.slashEnterSubmit;
+    interactive.steerEnabled = cfg.steerEnabled;
+    interactive.changed();
+  };
+  const configure = (arg: string) => {
+    const tokens = arg.trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) {
+      write('현재 입력 설정 · /config set <항목> <값>\n' +
+        (Object.keys(LIVE_SETTINGS) as LiveSetting[]).map(key =>
+          `  ${key} = ${cfg[key]} (${LIVE_SETTINGS[key]})`).join('\n') + '\n' +
+        (!cfg.steerEnabled ? '  Steer가 꺼져 있어 Ctrl+Enter는 일반 전송으로 동작해요.\n' : ''));
+      return;
+    }
+    try {
+      const [action, key, value] = tokens;
+      if (tokens.length !== 3 || action.toLowerCase() !== 'set') {
+        throw new Error('사용법: /config set <항목> <값>');
+      }
+      if (!Object.hasOwn(LIVE_SETTINGS, key)) {
+        throw new Error(`즉시 변경할 수 없는 항목: ${key} · /config로 지원 항목을 확인하세요.`);
+      }
+      const saved = setConfigValue(key, value);
+      Object.assign(cfg, { [saved.key]: saved.value });
+      applyInputSettings();
+      write(`설정 저장 및 적용 · ${saved.key} = ${saved.value}\n`);
+    } catch (error) {
+      write(ui.err(`설정 변경 실패: ${error instanceof Error ? error.message : String(error)}\n`));
+    }
+  };
+  if (interactive) {
+    interactive.onConfigCommand = configure;
+    applyInputSettings();
+  }
   const input = interactive ? new PassThrough() : process.stdin;
   const rl = readline.createInterface({ input, output: interactive ? new PassThrough() : process.stdout, terminal: false, historySize: 500 });
   const lines: string[] = [];
@@ -180,6 +228,12 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       }
     };
     interactive.modelIds = [ctx.model];
+    interactive.taskChoices = () => session.listTasks().map(task => ({
+      value: task.task_id,
+      label: task.task_id,
+      description: ('description' in task && task.description) ||
+        ('role' in task ? `${task.role} · ${task.status}` : task.status),
+    }));
     interactive.currentModel = () => session.activeModel;
     interactive.loadModelIds = async () => (await listModels(apiClient(ctx.apiKey))).map(item => item.id);
     interactive.summaryStatus = () => [
@@ -188,14 +242,10 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       `남은 예산: ${fmtUsd(tracker.remainingUsd)}${tracker.ledger.usageIncomplete ? ' (추정)' : ''}`,
     ];
     interactive.onInterrupt = onSigint;
-    interactive.enterAction = cfg.enterAction;
-    interactive.ctrlEnterAction = cfg.ctrlEnterAction;
     interactive.interruptKey = cfg.interruptKey;
-    interactive.shiftEnterAction = cfg.shiftEnterAction;
-    interactive.slashEnterSubmit = cfg.slashEnterSubmit;
-    interactive.onSteer = text => {
+    interactive.onSteer = (text, onReceipt) => {
       try {
-        return session.steer(text);
+        return session.steerUnavailableReason() ?? session.steer(text, onReceipt);
       } catch (error) {
         write(ui.warn(`Steer 전송 실패: ${(error as Error).message}\n`));
         return false;
@@ -256,6 +306,8 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
   };
 
   const commands: Record<string, (arg: string) => Promise<boolean | void>> = {
+    async config(arg) { configure(arg); },
+    async setting(arg) { configure(arg); },
     async context() { await session.refreshRuntimeStatus();write(session.runtimeStatus.lines().join('\n')+'\n'); },
     async autocompact() { await commands.context(''); },
     async cache() { write(session.runtimeStatus.lines()[1]+'\n'); },
@@ -269,7 +321,23 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     },
     async todos() { write(session.todos.lines().join('\n')+'\n'); },
     async tasks() {const tasks=session.listTasks();write(tasks.length?JSON.stringify(tasks,null,2)+'\n':'등록된 백그라운드 작업이 없습니다.\n');},
-    async task(id) {if(!id.trim())throw new Error('사용법: /task <id>');write(JSON.stringify(await session.taskStatus(id.trim()),null,2)+'\n');},
+    async task(arg) {
+      const ids = [...new Set(arg.trim().split(/\s+/).filter(Boolean))];
+      if (!ids.length) throw new Error('사용법: /task <id> [id ...]');
+      if (ids.length === 1) {
+        write(JSON.stringify(await session.taskStatus(ids[0]), null, 2) + '\n');
+        return;
+      }
+      const results = [];
+      for (const taskId of ids) {
+        try {
+          results.push(await session.taskStatus(taskId));
+        } catch (error) {
+          results.push({ task_id: taskId, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      write(JSON.stringify(results, null, 2) + '\n');
+    },
     async stop(id) {if(!id.trim())throw new Error('사용법: /stop <id>');write(JSON.stringify(await session.stopTask(id.trim()),null,2)+'\n');},
     async help() {
       write(HELP + `현재 입력 설정: Enter=${cfg.enterAction}, Ctrl+Enter=${cfg.ctrlEnterAction}, Shift+Enter=${cfg.shiftEnterAction}, slashEnterSubmit=${cfg.slashEnterSubmit}\n`);
@@ -464,7 +532,8 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       if (!trimmed) continue;
       if (trimmed.startsWith('/')) {
         const [name, ...rest] = trimmed.slice(1).split(/\s+/);
-        const fn = commands[name.toLowerCase()];
+        const command = name.toLowerCase();
+        const fn = Object.hasOwn(commands, command) ? commands[command] : undefined;
         if (!fn) {
           write(ui.err(`알 수 없는 명령어: /${name}  (/help)\n`));
           continue;

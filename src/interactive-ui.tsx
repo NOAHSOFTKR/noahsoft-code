@@ -1,7 +1,11 @@
+import { randomUUID } from 'node:crypto';
+import type { SteerReceipt } from './agent.js';
+import { STEER_LABELS, Transcript } from './transcript.js';
+import { selectSlashCommand, slashPalette, type SlashChoice } from './slash-commands.js';
 import { PROMPT_HISTORY_LIMIT, type PromptHistory } from './prompt-history.js';
 import { layoutDraft } from './draft-layout.js';
 import { modelCompletion } from './model-input.js';
-import type { InterruptKey } from './config.js';
+import { DEFAULT_ENTER_ACTIONS, type InputAction, type InterruptKey } from './config.js';
 import { InkInput } from './ink-input.js';
 import { EventEmitter } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
@@ -38,10 +42,116 @@ export class InteractiveInput extends EventEmitter {
   draft = '';
   draftWidth = Infinity;
   cursor = 0;
-  transcript = '';
-  queue: string[] = [];
+  private readonly displayTranscript = new Transcript();
+  get transcript() { return this.displayTranscript.text; }
+  private readonly pendingQueue: { id: string; text: string }[] = [];
+  get queue() { return this.pendingQueue.map(entry => entry.text); }
   panelVisible = false;
   modelIds: string[] = [];
+  taskChoices: () => SlashChoice[] = () => [];
+  private slashFocus?: string;
+  private slashDismissed?: string;
+  private checkedTasks = new Set<string>();
+
+  get commandPalette() {
+    return !this.question && !this.workspace && !this.queueSelection && !this.queueEdit &&
+      this.cursor === this.draft.length && this.slashDismissed !== this.draft
+      ? slashPalette(this.draft, this.modelIds, this.taskChoices)
+      : undefined;
+  }
+
+  paletteHighlight(choices: readonly SlashChoice[]) {
+    return Math.max(0, choices.findIndex(choice => choice.value === this.slashFocus));
+  }
+
+  paletteChecked(value: string) {
+    return this.checkedTasks.has(value);
+  }
+
+  get checkedTaskCount() { return this.checkedTasks.size; }
+
+  private resetPalette() {
+    this.slashFocus = undefined;
+    this.slashDismissed = undefined;
+    if (!/^\s*\/task[ 	]/i.test(this.draft)) this.checkedTasks.clear();
+  }
+
+  private fillCommand(value: string, focus?: string) {
+    this.draft = value;
+    this.cursor = value.length;
+    this.resetNavigation();
+    this.resetPalette();
+    this.slashFocus = focus;
+    this.changed();
+  }
+
+  private handleCommandPalette(input: string, key: Partial<Key>): boolean {
+    const palette = this.commandPalette;
+    if (!palette || key.ctrl || key.shift || key.meta || key.super || key.hyper) return false;
+    const { choices } = palette;
+    const selected = choices[this.paletteHighlight(choices)];
+    if (key.escape) {
+      this.slashFocus = undefined;
+      this.checkedTasks.clear();
+      this.slashDismissed = this.draft;
+      this.changed();
+      return true;
+    }
+    if (key.upArrow || key.downArrow || (key.tab && palette.kind === 'argument' && palette.argument.multiple)) {
+      if (!choices.length && !key.tab) return false;
+      if (choices.length) {
+        const current = this.paletteHighlight(choices);
+        const next = key.tab ? (current + 1) % choices.length : Math.max(0, Math.min(choices.length - 1, current + (key.upArrow ? -1 : 1)));
+        this.slashFocus = choices[next].value;
+        this.changed();
+      }
+      return true;
+    }
+    if (key.tab && selected) {
+      if (palette.kind === 'commands') this.fillCommand(selectSlashCommand(selected.value));
+      else this.fillCommand(`/${palette.command.name} ${selected.value}`, selected.value);
+      return true;
+    }
+    if (input === ' ' && palette.kind === 'argument' && palette.argument.multiple && selected &&
+        (!palette.query || this.slashFocus === selected.value)) {
+      if (key.eventType !== 'repeat') {
+        if (this.checkedTasks.has(selected.value)) this.checkedTasks.delete(selected.value);
+        else this.checkedTasks.add(selected.value);
+        this.changed();
+      }
+      return true;
+    }
+    if (!key.return) return false;
+    if (key.eventType === 'repeat') return true;
+    if (this.slashFocus !== undefined && !choices.some(choice => choice.value === this.slashFocus)) {
+      this.slashFocus = undefined;
+      this.changed();
+      return true;
+    }
+    if (palette.kind === 'commands') {
+      if (!this.slashFocus && palette.command && !palette.command.argument?.required) return false;
+      if (!selected) return false;
+      this.fillCommand(selectSlashCommand(selected.value));
+      return true;
+    }
+
+    if (palette.argument.multiple && this.checkedTasks.size) {
+      const existing = new Set(this.taskChoices().map(choice => choice.value));
+      const values = [...this.checkedTasks].filter(value => existing.has(value));
+      this.checkedTasks = new Set(values);
+      if (!values.length) { this.changed(); return true; }
+      this.fillCommand(`/${palette.command.name} ${values.join(' ')}`);
+      this.submit();
+      return true;
+    }
+    if (selected && this.slashFocus === selected.value) {
+      this.fillCommand(`/${palette.command.name} ${selected.value}`);
+      this.submit();
+      return true;
+    }
+    return !!palette.argument.required && !palette.query;
+  }
+
   enhanced = false;
   onWorkspaceModeChange = (_enabled: boolean) => {};
   workspace?: WorkspaceOverlay;
@@ -56,6 +166,57 @@ export class InteractiveInput extends EventEmitter {
     this.changed();
   }
   private queueRevision = 0;
+  // Number of pending requests before the reserved slot. The REPL waits at the slot.
+  private queueEdit?: { index: number; original: { id: string; text: string }; draft: string; cursor: number };
+  get editingQueuedRequest() { return this.queueEdit !== undefined; }
+
+  private beginQueueEdit(index: number) {
+    if (this.queueEdit || this.closed || this.pendingQueue[index] === undefined) return;
+    const [original] = this.pendingQueue.splice(index, 1);
+    this.queueRevision++;
+    this.queueEdit = { index, original, draft: this.draft, cursor: this.cursor };
+    this.cancelDraft(false, false);
+    this.displayTranscript.updateRequest(original.id, '편집 중', false);
+    this.draft = original.text;
+    this.cursor = original.text.length;
+    this.queueSelection = undefined;
+    this.workspace = undefined;
+    this.changed();
+  }
+
+  private takeQueuedRequest(): string | undefined {
+    if (this.queueEdit?.index === 0 || !this.pendingQueue.length) return;
+    const entry = this.pendingQueue.shift()!;
+    this.displayTranscript.updateRequest(entry.id, '');
+    const value = entry.text;
+    if (this.queueEdit) this.queueEdit.index--;
+    this.queueRevision++;
+    return value;
+  }
+
+  private finishQueueEdit(value: string, interrupt = false) {
+    const edit = this.queueEdit;
+    if (!edit || this.closed) return;
+    this.pendingQueue.splice(edit.index, 0, { id: edit.original.id, text: value });
+    this.displayTranscript.updateRequest(edit.original.id, '다음 턴 대기 중', false, clean(value));
+    this.queueRevision++;
+    this.queueEdit = undefined;
+    this.draft = edit.draft;
+    this.cursor = edit.cursor;
+    this.resetNavigation();
+    this.resetPalette();
+    // Resume only with a queued request. The restored draft is never submitted here.
+    if (this.waiter) {
+      const request = this.takeQueuedRequest();
+      if (request !== undefined) {
+        const resolve = this.waiter;
+        this.waiter = undefined;
+        resolve(request);
+      }
+    }
+    if (interrupt) this.onInterruptPrompt();
+    this.changed();
+  }
   queueSelection?: { index: number; revision: number };
   private suppressRecallRepeat = false;
   get canRestoreDraft() { return this.stashedDrafts.length > 0; }
@@ -71,8 +232,8 @@ export class InteractiveInput extends EventEmitter {
       if (key.eventType !== 'repeat') this.restoreDraft();
       return true;
     }
-    if (alt && input === 'q' && !this.queueSelection && this.queue.length) {
-      this.queueSelection = { index: this.queue.length - 1, revision: this.queueRevision };
+    if (alt && input === 'q' && !this.queueSelection && this.pendingQueue.length) {
+      this.queueSelection = { index: this.pendingQueue.length - 1, revision: this.queueRevision };
       this.changed();
       return true;
     }
@@ -85,20 +246,15 @@ export class InteractiveInput extends EventEmitter {
     } else if (!(key.ctrl || key.shift || key.meta || key.super || key.hyper)) {
       if (key.upArrow || key.downArrow || (key.return && key.eventType !== 'repeat')) {
         if (selection.revision !== this.queueRevision) {
-          this.queueSelection = this.queue.length
-            ? { index: Math.min(selection.index, this.queue.length - 1), revision: this.queueRevision }
+          this.queueSelection = this.pendingQueue.length
+            ? { index: Math.min(selection.index, this.pendingQueue.length - 1), revision: this.queueRevision }
             : undefined;
           this.write('대기열이 바뀌었어요. 표시된 요청을 다시 선택해 주세요.\n');
         } else if (key.return) {
-          const [entry] = this.queue.splice(selection.index, 1);
-          this.queueRevision++;
-          this.queueSelection = undefined;
-          if (entry !== undefined) {
-            this.suppressRecallRepeat = true;
-            this.useDraft(entry);
-          }
+          this.suppressRecallRepeat = true;
+          this.beginQueueEdit(selection.index);
         } else {
-          selection.index = Math.max(0, Math.min(this.queue.length - 1, selection.index + (key.upArrow ? -1 : 1)));
+          selection.index = Math.max(0, Math.min(this.pendingQueue.length - 1, selection.index + (key.upArrow ? -1 : 1)));
           this.changed();
         }
       }
@@ -129,7 +285,7 @@ export class InteractiveInput extends EventEmitter {
   }
 
   openWorkspace(view: WorkspaceView = 'menu') {
-    if (!this.enhanced || this.question || this.closed) return;
+    if (!this.enhanced || this.question || this.closed || this.queueEdit) return;
     const overlay: WorkspaceOverlay = { view, index: 0, query: '', loading: view === 'models' };
     if (view === 'queue') overlay.queue = { revision: this.queueRevision, entries: [...this.queue] };
     this.workspace = overlay;
@@ -188,10 +344,13 @@ export class InteractiveInput extends EventEmitter {
         this.openWorkspace('queue');
         this.workspace!.notice = '대기열이 바뀌었어요. 다시 선택해 주세요.';
       } else if (overlay.index < snapshot.entries.length) {
-        const [entry] = this.queue.splice(overlay.index, 1);
-        this.queueRevision++;
-        if (key.return) this.useDraft(entry);
-        else this.openWorkspace('queue');
+        if (key.return) this.beginQueueEdit(overlay.index);
+        else {
+          const [entry] = this.pendingQueue.splice(overlay.index, 1);
+          this.displayTranscript.updateRequest(entry.id, '대기 취소');
+          this.queueRevision++;
+          this.openWorkspace('queue');
+        }
       }
     } else if (key.return && overlay.view === 'menu') {
       switch (overlay.index) {
@@ -268,11 +427,17 @@ export class InteractiveInput extends EventEmitter {
   onInterrupt = () => {};
   onCycle = () => {};
   onInterruptPrompt = () => {};
-  onSteer = (_text: string) => false;
-  enterAction: 'newline' | 'queue' | 'interrupt' = 'newline';
-  ctrlEnterAction: 'newline' | 'queue' | 'interrupt' = 'queue';
-  shiftEnterAction: 'newline' | 'queue' | 'interrupt' = 'interrupt';
+  onSteer: (text: string, onReceipt: SteerReceipt) => boolean | string = () => false;
+  enterAction: InputAction = DEFAULT_ENTER_ACTIONS.enterAction;
+  ctrlEnterAction: InputAction = DEFAULT_ENTER_ACTIONS.ctrlEnterAction;
+  shiftEnterAction: InputAction = DEFAULT_ENTER_ACTIONS.shiftEnterAction;
   slashEnterSubmit = true;
+  steerEnabled = true;
+  onConfigCommand?: (arg: string) => void;
+
+  get effectiveCtrlEnterAction(): InputAction {
+    return this.steerEnabled ? this.ctrlEnterAction : 'queue';
+  }
   interruptKey?: InterruptKey;
   private promptHistory: string[];
 
@@ -289,10 +454,8 @@ export class InteractiveInput extends EventEmitter {
   }
 
   private moveVertical(direction: -1 | 1) {
-    if (direction === -1 && this.draft === '' && this.queue.length > 0) {
-      const entry = this.queue.pop()!;
-      this.queueRevision++;
-      this.useDraft(entry);
+    if (direction === -1 && this.draft === '' && this.pendingQueue.length > 0 && !this.queueEdit) {
+      this.beginQueueEdit(this.pendingQueue.length - 1);
       return;
     }
     const rows = layoutDraft(this.draft, this.draftWidth);
@@ -321,7 +484,7 @@ export class InteractiveInput extends EventEmitter {
   private questions: Question[] = [];
   get question() { return this.questions[0]; }
   changed() { this.emit('change'); }
-  write = (text: string) => { this.transcript = (this.transcript + clean(text)).slice(-200_000); this.changed(); };
+  write = (text: string) => { this.displayTranscript.append(clean(text)); this.changed(); };
   insert(text: string, pasted = false) {
     if (this.workspace && !this.question) {
       if (this.workspace.view === 'history' || this.workspace.view === 'models') {
@@ -340,6 +503,7 @@ export class InteractiveInput extends EventEmitter {
       this.resetNavigation();
       this.draft = this.draft.slice(0, this.cursor) + value + this.draft.slice(this.cursor);
       this.cursor += value.length;
+      this.resetPalette();
     }
     this.changed();
   }
@@ -347,8 +511,20 @@ export class InteractiveInput extends EventEmitter {
     if (this.closed) return;
     if (this.question) { const q = this.questions.shift()!; q.cleanup(); q.resolve(q.draft); this.changed(); return; }
     const value = this.draft;
+    if (this.queueEdit) {
+      if (!value.trim()) {
+        this.write('빈 요청은 전송할 수 없어요. Esc로 편집을 취소할 수 있어요.\n');
+        return;
+      }
+      this.suppressRecallRepeat = true;
+      this.finishQueueEdit(value, interrupt);
+      this.rememberPrompt(value);
+      return;
+    }
     this.cancelDraft(false, false);
     if (!value.trim()) { this.changed(); return; }
+    const config = /^\/(?:config|setting)(?:\s+([\s\S]*))?$/i.exec(value.trim());
+    if (config && this.onConfigCommand) { this.onConfigCommand(config[1] ?? ''); return; }
     if (value.trim().toLowerCase() === '/ui') { this.toggleWorkspaceMode(); return; }
     if (this.enhanced && value.trim().toLowerCase() === '/model') { this.openWorkspace('models'); return; }
     if (value.trim().toLowerCase() === '/status') { this.toggleStatusPanel(); return; }
@@ -368,31 +544,48 @@ export class InteractiveInput extends EventEmitter {
   private submitSteer() {
     const value = this.draft.trim();
     if (this.closed || !value) return;
+    if (!this.steerEnabled) {
+      this.write('Steer가 꺼져 있어요. 초안을 유지했어요.\n');
+      return;
+    }
     if (value.startsWith('/')) {
       this.write('Steer에는 일반 프롬프트를 입력해 주세요.\n');
       return;
     }
-    if (!this.onSteer(value)) {
-      this.write('Steer를 받을 수 있는 실행 중 요청이 없어요. 초안을 유지했습니다.\n');
+    let hasReceipt = false;
+    const accepted = this.onSteer(value, (id, status) => {
+      if (status === 'pending') {
+        hasReceipt = true;
+        this.displayTranscript.addRequest(id, clean(value), STEER_LABELS.pending);
+      } else {
+        this.displayTranscript.updateRequest(id, STEER_LABELS[status]);
+      }
+      this.changed();
+    });
+    if (accepted !== true) {
+      const reason = typeof accepted === 'string' ? accepted : '현재 요청은 Steer를 받을 수 없어요.';
+      this.write(`Steer 전송 보류 · ${reason} 초안을 유지했어요.\n`);
       return;
     }
     this.rememberPrompt(this.draft);
     this.cancelDraft(false, false);
-    this.write(`\n> [Steer · 반영 확인 대기] ${value}\n`);
+    if (!hasReceipt) this.displayTranscript.append(`\n> [${STEER_LABELS.unconfirmed}] ${clean(value)}\n`);
+    this.changed();
   }
 
   private dispatch(value: string, interrupt: boolean) {
-    this.write(`\n> ${value}\n`);
     if (interrupt) this.onInterruptPrompt();
     if (this.waiter) {
+      this.displayTranscript.append(`\n> ${clean(value)}\n`);
       const resolve = this.waiter;
       this.waiter = undefined;
       resolve(value);
     } else {
-      if (interrupt) this.queue.unshift(value);
-      else this.queue.push(value);
+      const entry = { id: randomUUID(), text: value };
+      if (interrupt) this.pendingQueue.unshift(entry);
+      else this.pendingQueue.push(entry);
       this.queueRevision++;
-      this.write(`(${interrupt ? '현재 작업 중단 요청 · 우선 실행' : '전송 대기'} ${this.queue.length}개 — 현재 작업이 끝나면 실행해요)\n`);
+      this.displayTranscript.addRequest(entry.id, clean(value), '다음 턴 대기 중');
     }
     this.changed();
   }
@@ -401,8 +594,8 @@ export class InteractiveInput extends EventEmitter {
     this.prompt = clean(prompt); this.changed();
     if (signal) return this.ask(prompt, signal);
     if (this.closed) return Promise.resolve(null);
-    if (this.queue.length) { const value = this.queue.shift()!; this.queueRevision++; this.changed(); return Promise.resolve(value); }
-    if (this.closed) return Promise.resolve(null);
+    const value = this.takeQueuedRequest();
+    if (value !== undefined) { this.changed(); return Promise.resolve(value); }
     return new Promise(resolve => { this.waiter = resolve; });
   }
   ask(prompt: string, signal?: AbortSignal): Promise<string | null> {
@@ -422,7 +615,14 @@ export class InteractiveInput extends EventEmitter {
     if (this.enhanced && key.eventType === 'repeat' && key.return && !this.question) return;
     if (key.ctrl && input === 'c') { this.onInterrupt(); return; }
     if (key.ctrl && input === 'd') { this.onInterruptPrompt(); this.close(); return; }
-    if (!this.question && !this.workspace && this.handleInlineQueue(input, key)) return;
+    if (!this.question && this.queueEdit) {
+      if (key.escape) {
+        this.finishQueueEdit(this.queueEdit.original.text);
+        return;
+      }
+      if ((key.meta && ['q', 'd', 's', 'm', 'p'].includes(input)) || (key.ctrl && input === 'r')) return;
+    }
+    if (!this.question && !this.workspace && !this.queueEdit && this.handleInlineQueue(input, key)) return;
     if (key.meta && !key.ctrl && !key.shift && !key.super && !key.hyper && input === 's') {
       if (!this.question && !this.workspace && key.eventType !== 'repeat') this.submitSteer();
       return;
@@ -441,6 +641,7 @@ export class InteractiveInput extends EventEmitter {
         return;
       }
     }
+    if (this.handleCommandPalette(input, key)) return;
     if (key.tab && key.shift && !this.question) { this.onCycle(); return; }
     if (key.tab && !this.question && this.modelSuggestion) {
       this.resetNavigation();
@@ -458,12 +659,19 @@ export class InteractiveInput extends EventEmitter {
     }
     const enter = key.return || input === '\n' || (key.ctrl && input === 'j');
     if (enter) {
-      if (this.question) this.submit();
-      else {
-        const plain = key.return && !key.ctrl && !key.shift;
-        const action = plain && this.slashEnterSubmit && this.draft.trim().startsWith('/') && !this.draft.includes('\n') ? 'queue' : plain ? this.enterAction : key.shift ? this.shiftEnterAction : this.ctrlEnterAction;
-        if (action === 'newline') this.insert('\n'); else this.submit(action === 'interrupt');
-      }
+      const plain = key.return && !key.ctrl && !key.shift;
+      const action = plain && this.slashEnterSubmit && this.draft.trim().startsWith('/') && !this.draft.includes('\n') ? 'queue' : plain ? this.enterAction : key.shift ? this.shiftEnterAction : this.effectiveCtrlEnterAction;
+      if (this.question) {
+        if (plain || (action !== 'steer' && (this.steerEnabled || key.shift))) this.submit();
+        else this.write('승인 질문이 열려 있어요. Enter로 질문에 답해 주세요.\n');
+      } else if (action === 'steer' && !this.steerEnabled) this.submit();
+      else if (action === 'steer') {
+        if (key.eventType === 'repeat') return;
+        if (!this.busy()) this.submit();
+        else if (this.queueEdit) this.write('대기 요청을 편집 중이에요. Enter로 편집을 접수하거나 Esc로 취소해 주세요.\n');
+        else this.submitSteer();
+      } else if (action === 'newline') this.insert('\n');
+      else this.submit(action === 'interrupt');
       return;
     }
     if (key.upArrow || key.downArrow) {
@@ -475,6 +683,7 @@ export class InteractiveInput extends EventEmitter {
       if (this.question) this.question.draft = this.question.draft.slice(0, -1);
       else if (key.delete) this.draft = this.draft.slice(0, this.cursor) + this.draft.slice(this.cursor + ([...this.draft.slice(this.cursor)][0]?.length ?? 0));
       else if (this.cursor > 0) { const previous = [...this.draft.slice(0, this.cursor)].at(-1)!; this.draft = this.draft.slice(0, this.cursor - previous.length) + this.draft.slice(this.cursor); this.cursor -= previous.length; }
+      if (!this.question) this.resetPalette();
       this.changed(); return;
     }
     if (!this.question && (key.leftArrow || key.rightArrow || key.home || key.end)) {
@@ -490,15 +699,21 @@ export class InteractiveInput extends EventEmitter {
     if (this.closed) return;
     this.workspace = undefined;
     this.queueSelection = undefined;
-    this.closed = true; this.queue = []; this.waiter?.(null); this.waiter = undefined;
+    this.queueEdit = undefined;
+    this.closed = true; this.pendingQueue.length = 0; this.waiter?.(null); this.waiter = undefined;
     for (const q of this.questions.splice(0)) { q.cleanup(); q.resolve(null); }
     this.changed();
   }
   cancelDraft(notify = true, recover = true) {
+    if (recover && this.queueEdit) {
+      this.finishQueueEdit(this.queueEdit.original.text);
+      return;
+    }
     if (recover && this.enhanced) this.stashDraft();
     this.draft = '';
     this.cursor = 0;
     this.resetNavigation();
+    this.resetPalette();
     if (notify) this.changed();
   }
 }
@@ -564,7 +779,14 @@ function Screen({ input }: { input: InteractiveInput }) {
   const selectedQueueIndex = Math.min(input.queueSelection?.index ?? input.queue.length - 1, input.queue.length - 1);
   const queueStart = Math.max(0, Math.min(selectedQueueIndex, input.queue.length - queueRows));
   const showQueue = !input.question && (queueRows > 0 || !!input.queueSelection);
-  const transcriptRows = Math.max(1, height - inputLines - (side || !input.panelVisible ? 6 : 11) - summaryRows - (showQueue ? queueRows + 1 : 0));
+  const palette = input.commandPalette;
+  const paletteSelected = palette ? input.paletteHighlight(palette.choices) : 0;
+  const availableRows = height - inputLines - (side || !input.panelVisible ? 6 : 11) - summaryRows - (showQueue ? queueRows + 1 : 0);
+  const showPalette = palette && availableRows >= 3;
+  const paletteCount = showPalette ? Math.min(palette.choices.length, 5, availableRows - 3) : 0;
+  const paletteStart = Math.max(0, paletteSelected - paletteCount + 1);
+  const paletteRows = showPalette ? 2 + paletteCount : 0;
+  const transcriptRows = Math.max(1, availableRows - paletteRows);
   const history = useMemo(() => wrapAnsi(input.transcript, Math.max(1, paneWidth), { hard: true }).split('\n'), [input.transcript, paneWidth]);
   input.maxScroll = Math.max(0, history.length - transcriptRows);
   const end = history.length - Math.min(input.scroll, input.maxScroll);
@@ -583,7 +805,7 @@ function Screen({ input }: { input: InteractiveInput }) {
   }).join('\n');
   if (!ready) return <Text>CVP UI 준비 중…</Text>;
   return <Box flexDirection="column" width={width} height={height - 1} overflow="hidden">
-    <Text bold color="cyan" wrap="truncate-end">CVP CLI{input.enhanced ? ' · 작업 모드' : ''} · {input.busy() ? '작업 중' : '입력 가능'} · 전송 대기 {input.queue.length}개{input.busy() && ' · Alt+S 지시 추가'}</Text>
+    <Text bold color="cyan" wrap="truncate-end">CVP CLI{input.enhanced ? ' · 작업 모드' : ''} · {input.busy() ? '작업 중' : '입력 가능'} · 전송 대기 {input.queue.length}개{input.busy() && input.steerEnabled && (input.ctrlEnterAction === 'steer' ? ' · Ctrl+Enter 지시 추가' : ' · Alt+S 지시 추가')}</Text>
     {!input.panelVisible && <Text dimColor wrap="truncate-end">{input.summaryStatus().map(clean).join(' · ')}</Text>}
     {input.workspace && !input.question
       ? <WorkspaceOverlayView input={input} maxRows={Math.max(2, Math.min(8, height - 8))}/>
@@ -602,14 +824,32 @@ function Screen({ input }: { input: InteractiveInput }) {
             </Text>;
           })}
         </Box>}
+        {showPalette && <Box flexDirection="column" flexShrink={0}>
+          <Text bold color="cyan" wrap="truncate-end">
+            {palette.kind === 'argument'
+              ? `/${palette.command.name} · ${palette.argument.name} · ↑↓/Tab 선택 · ${palette.argument.multiple ? `Space 체크 (${input.checkedTaskCount}) · ` : ''}Enter 제출`
+              : '명령어 · ↑↓ 탐색 · Tab 채우기 · Enter 선택 · Esc 닫기'}
+          </Text>
+          <Text dimColor wrap="truncate-end">
+            {palette.kind === 'argument' ? palette.argument.help : (palette.choices[paletteSelected]?.description ?? '')}
+          </Text>
+          {palette.choices.slice(paletteStart, paletteStart + paletteCount).map((choice, index) => {
+            const selected = index + paletteStart === paletteSelected;
+            const multiple = palette.kind === 'argument' && palette.argument.multiple;
+            return <Text key={choice.value} color={selected ? 'cyan' : undefined} wrap="truncate-end">
+              {selected ? '› ' : '  '}{multiple ? (input.paletteChecked(choice.value) ? '[x] ' : '[ ] ') : ''}
+              {clean(choice.label)}{choice.description ? `  ${clean(choice.description)}` : ''}
+            </Text>;
+          })}
+        </Box>}
         <Box borderStyle="round" borderColor={input.question ? 'yellow' : 'green'} flexDirection="column" flexShrink={0} height={inputLines + 2} overflow="hidden">
-          <Text color={input.question ? 'yellow' : 'green'}>{input.question ? wrapAnsi(input.question.prompt, Math.max(1, paneWidth - 2), { hard: true }).split('\n').slice(-(inputLines - 1)).join('\n') : input.prompt + (input.canRestoreDraft ? ' · Alt+D 보관 초안 복구' : '')}</Text>
+          <Text color={input.question ? 'yellow' : 'green'}>{input.question ? wrapAnsi(input.question.prompt, Math.max(1, paneWidth - 2), { hard: true }).split('\n').slice(-(inputLines - 1)).join('\n') : input.editingQueuedRequest ? '대기 요청 편집 · Esc 취소' : input.prompt + (input.canRestoreDraft ? ' · Alt+D 보관 초안 복구' : '')}</Text>
           <Text>{visibleDraft}</Text>
         </Box>
       </Box>
       {input.panelVisible && <Box width={side ? panelWidth : width} height={panelRows} borderStyle="round" borderColor={input.statusFocused ? "cyan" : "gray"} flexDirection="column" flexShrink={0} overflow="hidden"><Text bold>상태 · Tab/PgUp/PgDn 이동</Text><Text wrap="wrap">{wrapAnsi(input.status().map(clean).join('\n'), side ? panelWidth - 2 : Math.max(1, width - 2), { hard: true }).split('\n').slice(input.statusScroll).join('\n')}</Text></Box>}
     </Box>}
-    <Text dimColor wrap="truncate-end">{input.modelSuggestion ? `Tab 자동완성 · ${input.modelSuggestion}` : <>{input.enhanced ? 'Alt+M 작업 메뉴 · Alt+P 모델 · Ctrl+R 기록 · ' : '/ui 작업 모드 · '}Enter {input.enterAction} · Ctrl+Enter {input.ctrlEnterAction} · Shift+Enter {input.shiftEnterAction}{input.interruptKey ? ` · ${input.interruptKey} interrupt` : ''} · 휠/PgUp/PgDn 기록 · Shift+드래그 선택</>}</Text>
+    <Text dimColor wrap="truncate-end">{input.modelSuggestion ? `Tab 자동완성 · ${input.modelSuggestion}` : <>{input.enhanced ? 'Alt+M 작업 메뉴 · Alt+P 모델 · Ctrl+R 기록 · ' : '/ui 작업 모드 · '}Enter {input.enterAction} · Ctrl+Enter {input.effectiveCtrlEnterAction === 'steer' ? 'Steer/전송' : input.effectiveCtrlEnterAction} · Shift+Enter {input.shiftEnterAction}{input.interruptKey ? ` · ${input.interruptKey} interrupt` : ''} · 휠/PgUp/PgDn 기록 · Shift+드래그 선택</>}</Text>
   </Box>;
 }
 

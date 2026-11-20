@@ -4,7 +4,7 @@ import {InteractiveInput} from '../dist/interactive-ui.js';
 const enter={return:true}, ctrlEnter={return:true,ctrl:true}, shiftEnter={return:true,shift:true};
 
 test('busy input keeps FIFO submissions and next draft while interrupt gets priority',async()=>{
- const ui=new InteractiveInput();let interrupted=0;ui.onInterruptPrompt=()=>interrupted++;
+ const ui=new InteractiveInput();ui.shiftEnterAction='interrupt';let interrupted=0;ui.onInterruptPrompt=()=>interrupted++;
  ui.insert('first');ui.key('',ctrlEnter);ui.insert('second');ui.key('',ctrlEnter);
  ui.insert('urgent');ui.key('',shiftEnter);ui.insert('unfinished');
  assert.equal(interrupted,1);assert.deepEqual(ui.queue,['urgent','first','second']);
@@ -12,7 +12,7 @@ test('busy input keeps FIFO submissions and next draft while interrupt gets prio
  assert.equal(ui.draft,'unfinished');ui.close();
 });
 test('normal Enter, CtrlJ fallback and configurable swap dispatch correct actions',async()=>{
- const ui=new InteractiveInput();ui.insert('one');ui.key('',enter);assert.equal(ui.draft,'one\n');
+ const ui=new InteractiveInput();ui.enterAction='newline';ui.ctrlEnterAction='queue';ui.insert('one');ui.key('',enter);assert.equal(ui.draft,'one\n');
  ui.key('j',{ctrl:true});assert.equal(await ui.readLine('> '),'one\n');
  let count=0;ui.onInterruptPrompt=()=>count++;ui.ctrlEnterAction='interrupt';ui.shiftEnterAction='newline';ui.enterAction='queue';
  ui.insert('two');ui.key('',shiftEnter);assert.equal(ui.draft,'two\n');ui.key('',ctrlEnter);assert.equal(count,1);
@@ -30,7 +30,7 @@ test('single line slash Enter and status toggle honor configuration',async()=>{
  assert.equal(ui.statusFocused, false);
  assert.equal(ui.queue.length, 0);
  ui.insert('/help');ui.key('',enter);assert.equal(await ui.readLine('> '),'/help');
- ui.slashEnterSubmit=false;ui.insert('/help');ui.key('',enter);assert.equal(ui.draft,'/help\n');ui.close();
+ ui.enterAction='newline';ui.slashEnterSubmit=false;ui.insert('/help');ui.key('',enter);assert.equal(ui.draft,'/help\n');ui.close();
 });
 test('paste never sends, and approval answers cannot consume queue or main draft',async()=>{
  const ui=new InteractiveInput();ui.insert('queued');ui.submit();ui.insert('draft\nsecond',true);
@@ -106,7 +106,7 @@ test('arrows move across width-wrapped rows without changing submitted text', as
  ui.close();
 });
 
-test('workspace recalls the right queued prompt and stashes the current draft', async () => {
+test('workspace recalls the right queued prompt and cancels back to the original draft', async () => {
  const ui = new InteractiveInput();
  ui.insert('first'); ui.submit();
  ui.insert('second'); ui.submit();
@@ -124,10 +124,9 @@ test('workspace recalls the right queued prompt and stashes the current draft', 
  ui.key('', enter);
  assert.equal(ui.draft, 'second');
  assert.deepEqual(ui.queue, []);
- ui.openWorkspace();
- for (let i = 0; i < 3; i++) ui.key('', {downArrow:true});
- ui.key('', enter);
+ ui.key('', {escape:true});
  assert.equal(ui.draft, 'work in progress');
+ assert.deepEqual(ui.queue, ['second']);
  ui.close();
 });
 
@@ -199,7 +198,7 @@ test('Alt+S sends a separate Steer action and keeps drafts when unavailable', as
  ui.insert('leave that file alone');
  ui.key('s', steerKey);
  assert.equal(ui.draft, 'leave that file alone');
- ui.onSteer = text => { steers.push(text); return true; };
+ ui.onSteer = (text, receipt) => { steers.push(text); receipt('request-id', 'pending'); return true; };
  const approval = ui.ask('allow?');
  ui.key('s', steerKey);
  assert.deepEqual(steers, []);
@@ -212,24 +211,72 @@ test('Alt+S sends a separate Steer action and keeps drafts when unavailable', as
  assert.deepEqual(ui.queue, ['ordinary queued']);
  assert.equal(ui.draft, '');
  assert.equal(interrupts, 0);
- assert.match(ui.transcript, /Steer · 반영 확인 대기/);
+ assert.match(ui.transcript, /\[현재 턴 반영 대기\]/);
  ui.close();
 });
 
-test('inline queue recalls only the chosen item and restores the existing draft', () => {
+test('editing a middle item replaces it in place and restores the exact cursor', async () => {
  const ui = new InteractiveInput();
- for (const request of ['first', 'edit middle', 'last']) { ui.insert(request); ui.submit(); }
+ ui.enterAction = 'queue';
+ for (const request of ['A', 'B', 'C']) { ui.insert(request); ui.submit(); }
  ui.insert('original draft');
+ ui.key('', {leftArrow:true});
+ const cursor = ui.cursor;
  ui.key('q', {meta:true});
  ui.key('', {upArrow:true});
  ui.key('', enter);
- assert.equal(ui.draft, 'edit middle');
- assert.deepEqual(ui.queue, ['first', 'last']);
+ assert.equal(ui.draft, 'B');
+ assert.deepEqual(ui.queue, ['A', 'C']);
  ui.key('', {...enter,eventType:'repeat'});
- assert.deepEqual(ui.queue, ['first', 'last']);
- ui.key('d', {meta:true});
+ assert.equal(ui.draft, 'B');
+ ui.insert(' corrected');
+ ui.key('', enter);
  assert.equal(ui.draft, 'original draft');
- assert.deepEqual(ui.queue, ['first', 'last']);
+ assert.equal(ui.cursor, cursor);
+ assert.deepEqual(ui.queue, ['A', 'B corrected', 'C']);
+ ui.key('', {...enter,eventType:'repeat'});
+ assert.deepEqual(ui.queue, ['A', 'B corrected', 'C']);
+ ui.close();
+});
+
+test('cancelling after earlier items run restores the original request ahead of later items', async () => {
+ const ui = new InteractiveInput();
+ ui.enterAction = 'queue';
+ for (const request of ['A', 'B', 'C']) { ui.insert(request); ui.submit(); }
+ ui.insert('original draft');
+ ui.key('', {leftArrow:true});
+ const cursor = ui.cursor;
+ ui.key('q', {meta:true}); ui.key('', {upArrow:true}); ui.key('', enter);
+ assert.equal(await ui.readLine('> '), 'A');
+ const atReservedSlot = ui.readLine('> ');
+ ui.key('', {backspace:true});
+ ui.key('', enter);
+ assert.equal(ui.editingQueuedRequest, true);
+ assert.equal(ui.draft, '');
+ assert.deepEqual(ui.queue, ['C']);
+ ui.key('', {escape:true});
+ assert.equal(ui.draft, 'original draft');
+ assert.equal(ui.cursor, cursor);
+ assert.equal(await atReservedSlot, 'B');
+ assert.equal(await ui.readLine('> '), 'C');
+ assert.deepEqual(ui.queue, []);
+ ui.close();
+});
+
+test('accepting at a reserved head resumes the edited request without displacing later requests', async () => {
+ const ui = new InteractiveInput();
+ ui.enterAction = 'interrupt';
+ let interrupts = 0;
+ ui.onInterruptPrompt = () => interrupts++;
+ for (const request of ['B', 'C']) { ui.insert(request); ui.submit(); }
+ ui.insert('draft');
+ ui.key('q', {meta:true}); ui.key('', {upArrow:true}); ui.key('', enter);
+ const waiting = ui.readLine('> ');
+ ui.insert(' revised'); ui.key('', enter);
+ assert.equal(await waiting, 'B revised');
+ assert.deepEqual(ui.queue, ['C']);
+ assert.equal(ui.draft, 'draft');
+ assert.equal(interrupts, 1);
  ui.close();
 });
 
@@ -250,5 +297,151 @@ test('inline selection cannot recall the wrong item when the queue drains', asyn
  ui.insert('n'); ui.key('', enter);
  assert.equal(await answer, 'n');
  assert.equal(ui.draft, 'draft');
+ ui.close();
+});
+
+test('slash palette can complete a command and submit multiple selected task IDs', async () => {
+ const ui = new InteractiveInput();
+ ui.taskChoices = () => [
+   {value:'one',label:'First'}, {value:'two',label:'Second'}, {value:'three',label:'Third'},
+ ];
+ ui.insert('/sta');
+ ui.key('', {tab:true});
+ assert.equal(ui.draft.trim(), '/status');
+ assert.equal(ui.panelVisible, false);
+ ui.key('', enter);
+ assert.equal(ui.panelVisible, true);
+
+ ui.insert('/task ');
+ ui.key(' ', {});
+ ui.key('', {downArrow:true});
+ ui.key('', {tab:true});
+ ui.key(' ', {});
+ assert.deepEqual(ui.queue, []);
+ ui.key('', enter);
+ assert.equal(await ui.readLine('> '), '/task one three');
+ ui.close();
+});
+
+test('slash argument selection requires a value for stop and preserves approval input', async () => {
+ const ui = new InteractiveInput();
+ ui.taskChoices = () => [{value:'first',label:'First command'}];
+ ui.insert('/stop ');
+ ui.key('', enter);
+ assert.deepEqual(ui.queue, []);
+ const approval = ui.ask('allow?');
+ ui.key('', {tab:true});
+ ui.insert('n'); ui.key('', enter);
+ assert.equal(await approval, 'n');
+ assert.equal(ui.draft, '/stop ');
+ ui.key('', {tab:true});
+ assert.equal(ui.draft.trim(), '/stop first');
+ assert.deepEqual(ui.queue, []);
+ ui.key('', enter);
+ assert.equal(await ui.readLine('> '), '/stop first');
+ ui.close();
+});
+
+test('partial slash command fills first without dispatching a destructive command', async () => {
+ const ui = new InteractiveInput();
+ ui.insert('/cl');
+ ui.key('', enter);
+ assert.equal(ui.draft, '/clear');
+ assert.deepEqual(ui.queue, []);
+ ui.key('', enter);
+ assert.equal(await ui.readLine('> '), '/clear');
+ ui.close();
+});
+
+test('default Ctrl+Enter steers while busy, keeps rejected drafts, and submits once when idle', async () => {
+ const ui = new InteractiveInput();
+ let busy = true;
+ ui.busy = () => busy;
+ const steers = [];
+ ui.onSteer = (text, receipt) => { steers.push(text); receipt('request-id', 'pending'); return true; };
+ ui.onInterruptPrompt = () => assert.fail('Ctrl+Enter must not interrupt');
+ ui.insert('B'); ui.key('', ctrlEnter);
+ assert.deepEqual(steers, ['B']);
+ assert.deepEqual(ui.queue, []);
+ assert.equal(ui.draft, '');
+
+ ui.onSteer = () => '현재 턴 마무리 중이에요.';
+ ui.insert('keep B'); ui.key('', ctrlEnter);
+ assert.equal(ui.draft, 'keep B');
+ assert.deepEqual(ui.queue, []);
+ assert.match(ui.transcript, /마무리 중/);
+
+ const answer = ui.ask('allow?');
+ ui.insert('y'); ui.key('', ctrlEnter);
+ assert.equal(ui.question.draft, 'y');
+ ui.key('', enter); assert.equal(await answer, 'y');
+ assert.equal(ui.draft, 'keep B');
+
+ busy = false;
+ const next = ui.readLine('> ');
+ ui.key('', ctrlEnter);
+ assert.equal(await next, 'keep B');
+ assert.deepEqual(ui.queue, []);
+ assert.equal(ui.draft, '');
+ ui.close();
+});
+
+test('duplicate text has independent receipt rows keyed by request ID', () => {
+ const ui = new InteractiveInput();
+ ui.busy = () => true;
+ const receipts = [];
+ ui.onSteer = (text, receipt) => {
+   assert.equal(text, 'same text');
+   const id = 'id-' + receipts.length;
+   receipts.push(status => receipt(id, status));
+   receipt(id, 'pending');
+   return true;
+ };
+ for (let i = 0; i < 2; i++) { ui.insert('same text'); ui.key('', ctrlEnter); }
+ ui.write('assistant output\n');
+ receipts[1]('follow-up');
+ assert.match(ui.transcript, /\[현재 턴 반영 대기\] same text\n\n> \[읽음 · 후속 턴\] same text/);
+ receipts[0]('unconfirmed');
+ assert.match(ui.transcript, /\[처리 미확인\] same text\n\n> \[읽음 · 후속 턴\] same text/);
+ assert.equal(ui.transcript.match(/same text/g).length, 2);
+ assert.match(ui.transcript, /assistant output/);
+ ui.close();
+});
+
+test('queue status is display-only and follows its entry through an edit', async () => {
+ const ui = new InteractiveInput();
+ ui.insert('first'); ui.submit();
+ ui.insert('original'); ui.submit();
+ ui.key('q', {meta:true}); ui.key('', enter);
+ ui.insert(' amended'); ui.submit();
+ assert.match(ui.transcript, /\[다음 턴 대기 중\] original amended/);
+ assert.equal(await ui.readLine('> '), 'first');
+ assert.equal(await ui.readLine('> '), 'original amended');
+ assert.doesNotMatch(ui.transcript, /\[다음 턴 대기 중\]/);
+ assert.equal(ui.transcript.match(/original/g).length, 1);
+ ui.close();
+});
+
+test('disabled Steer keeps Alt+S draft and uses Ctrl+Enter as ordinary queue submission', async () => {
+ const ui = new InteractiveInput();
+ ui.steerEnabled = false;
+ ui.busy = () => true;
+ ui.ctrlEnterAction = 'interrupt';
+ ui.onSteer = () => assert.fail('disabled Steer');
+ ui.onInterruptPrompt = () => assert.fail('disabled Ctrl+Enter must queue');
+ ui.insert('keep me');
+ ui.key('s', {meta:true});
+ assert.equal(ui.draft, 'keep me');
+ assert.match(ui.transcript, /Steer가 꺼져 있어요/);
+ const approval = ui.ask('allow?');
+ ui.insert('n'); ui.key('', ctrlEnter);
+ assert.ok(ui.question);
+ ui.key('', enter);
+ assert.equal(await approval, 'n');
+ ui.key('', ctrlEnter);
+ assert.deepEqual(ui.queue, ['keep me']);
+ ui.enterAction = 'steer';
+ ui.insert('enter too'); ui.key('', enter);
+ assert.deepEqual(ui.queue, ['keep me', 'enter too']);
  ui.close();
 });

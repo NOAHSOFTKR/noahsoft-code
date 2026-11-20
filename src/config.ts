@@ -22,7 +22,8 @@ export function agentConfigDir(): string {
   return path.join(cvpHome(), 'agent');
 }
 
-export type InputAction = 'newline' | 'queue' | 'interrupt';
+export type InputAction = 'newline' | 'queue' | 'interrupt' | 'steer';
+export const DEFAULT_ENTER_ACTIONS = { enterAction: 'queue', ctrlEnterAction: 'steer', shiftEnterAction: 'newline' } as const;
 
 export type InterruptKey = 'ctrl+g' | 'ctrl+k' | 'ctrl+u';
 
@@ -39,6 +40,7 @@ export interface FileConfig {
   ctrlEnterAction?: InputAction;
   shiftEnterAction?: InputAction;
   slashEnterSubmit?: boolean;
+  steerEnabled?: boolean;
   model?: string;
   subagentTools?: boolean;
   effort?: EffortLevel;
@@ -61,6 +63,7 @@ const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mo
   ctrlEnterAction: 'inputAction',
   shiftEnterAction: 'inputAction',
   slashEnterSubmit: 'boolean',
+  steerEnabled: 'boolean',
   model: 'string',
   subagentTools: 'boolean',
   effort: 'effort',
@@ -133,8 +136,8 @@ export function setConfigValue(rawKey: string, rawValue: string): { key: string;
   const cfg = loadFileConfig() as Record<string, unknown>;
   cfg[key] = value;
   if (['enterAction', 'ctrlEnterAction', 'shiftEnterAction'].includes(key) &&
-      [cfg.enterAction ?? 'newline', cfg.ctrlEnterAction ?? 'queue', cfg.shiftEnterAction ?? 'interrupt'].every(action => action === 'newline')) {
-    throw new Error('Enter 계열 키 중 적어도 하나에는 queue 또는 interrupt 전송 동작을 지정해야 합니다.');
+      [cfg.enterAction ?? DEFAULT_ENTER_ACTIONS.enterAction, cfg.ctrlEnterAction ?? DEFAULT_ENTER_ACTIONS.ctrlEnterAction, cfg.shiftEnterAction ?? DEFAULT_ENTER_ACTIONS.shiftEnterAction].every(action => action === 'newline')) {
+    throw new Error('Enter 계열 키 중 적어도 하나에는 queue, interrupt, steer 중 하나의 전송 동작을 지정해야 합니다.');
   }
   saveFileConfig(cfg as FileConfig);
   return { key, value };
@@ -167,6 +170,7 @@ export interface ResolvedConfig {
   ctrlEnterAction: InputAction;
   shiftEnterAction: InputAction;
   slashEnterSubmit: boolean;
+  steerEnabled: boolean;
   model?: string;
   subagentTools?: boolean;
   effort?: EffortLevel;
@@ -184,8 +188,8 @@ export interface ResolvedConfig {
 }
 
 export function parseInputAction(value: unknown): InputAction {
-  if (typeof value !== 'string' || !['newline', 'queue', 'interrupt'].includes(value)) {
-    throw new Error('입력 동작에는 newline, queue, interrupt 중 하나가 필요합니다.');
+  if (typeof value !== 'string' || !['newline', 'queue', 'interrupt', 'steer'].includes(value)) {
+    throw new Error('입력 동작에는 newline, queue, interrupt, steer 중 하나가 필요합니다.');
   }
   return value as InputAction;
 }
@@ -227,16 +231,19 @@ export function resolveConfig(flags: { supervised?: boolean; subagentTools?: boo
   else if (env.CVP_PERMISSION_MODE?.trim()) [permissionMode, permissionModeSource] = [parsePermissionMode(env.CVP_PERMISSION_MODE), 'env'];
   else if (file.permissionMode) [permissionMode, permissionModeSource] = [parsePermissionMode(file.permissionMode), 'config'];
 
-  const enterAction = parseInputAction(file.enterAction ?? 'newline');
-  const ctrlEnterAction = parseInputAction(file.ctrlEnterAction ?? 'queue');
-  const shiftEnterAction = parseInputAction(file.shiftEnterAction ?? 'interrupt');
+  const enterAction = parseInputAction(file.enterAction ?? DEFAULT_ENTER_ACTIONS.enterAction);
+  const ctrlEnterAction = parseInputAction(file.ctrlEnterAction ?? DEFAULT_ENTER_ACTIONS.ctrlEnterAction);
+  const shiftEnterAction = parseInputAction(file.shiftEnterAction ?? DEFAULT_ENTER_ACTIONS.shiftEnterAction);
   if ([enterAction, ctrlEnterAction, shiftEnterAction].every(action => action === 'newline')) {
-    throw new Error('Enter 계열 키 중 적어도 하나에는 queue 또는 interrupt 전송 동작을 지정해야 합니다.');
+    throw new Error('Enter 계열 키 중 적어도 하나에는 queue, interrupt, steer 중 하나의 전송 동작을 지정해야 합니다.');
   }
-  if (file.slashEnterSubmit !== undefined && typeof file.slashEnterSubmit !== 'boolean') {
-    throw new Error('slashEnterSubmit에는 true 또는 false가 필요합니다.');
+  for (const key of ['slashEnterSubmit', 'steerEnabled'] as const) {
+    if (file[key] !== undefined && typeof file[key] !== 'boolean') {
+      throw new Error(`${key}에는 true 또는 false가 필요합니다.`);
+    }
   }
   return {
+    steerEnabled: file.steerEnabled ?? true,
     workspaceMode: file.workspaceMode === true,
     interruptKey: file.interruptKey === undefined ? undefined : parseInterruptKey(file.interruptKey),
     enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit: file.slashEnterSubmit ?? true,

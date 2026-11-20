@@ -40,6 +40,9 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
   }
 }
 
+export type SteerReceiptStatus = 'pending' | 'same-turn' | 'follow-up' | 'unconfirmed';
+export type SteerReceipt = (id: string, status: SteerReceiptStatus) => void;
+
 export interface AgentSessionOptions {
   apiKey: string;
   model: string;
@@ -121,8 +124,7 @@ export class AgentSession {
   private nativeUsagePending = false;
   private input = new InputQueue();
   private pending: { id: string; resolve: (o: TurnOutcome) => void } | undefined;
-  private steerIds = new Map<string, number>();
-  private steerSequence = 0;
+  private steerIds = new Map<string, SteerReceipt | undefined>();
   private rootResultReceived = false;
   private turnError: string | undefined;
   private canSteer = false;
@@ -227,7 +229,7 @@ export class AgentSession {
     this.interrupted = false;
     if (this.steerReceiptTimer) clearTimeout(this.steerReceiptTimer);
     this.steerReceiptTimer = undefined;
-    if (this.steerIds.size) this.out(ui.warn(`\nSteer · 지시 ${this.steerIds.size}건 처리 미확인\n`));
+    for (const [id, receipt] of this.steerIds) receipt?.(id, 'unconfirmed');
     this.steerIds.clear();
     const p = this.pending;
     this.pending = undefined;
@@ -266,11 +268,19 @@ export class AgentSession {
         : this.o.permState.mode === 'fullbypass' && !/^\/compact(?:\s|$)/.test(text) ? `${text}\n\n[CVP CLI: fullbypass 모드, 사용자 감독 확인됨. 위험 명령·작업 폴더 밖 파일 도구 접근도 자동 승인됩니다. 인증·예산·도구 구성 제한은 유지됩니다.]` : text;
   }
 
+  steerUnavailableReason(): string | undefined {
+    if (this.dead) return '세션이 종료됐어요.';
+    if (!this.pending || !this.busy) return '실행 중인 요청이 없어요.';
+    if (this.interrupted) return '현재 요청을 중단하는 중이에요.';
+    if (!this.canSteer) return '현재 요청이 마무리 중이거나 추가 지시를 받을 수 없는 종류예요.';
+    if (this.steerIds.size >= 16) return '처리 확인을 기다리는 추가 지시가 너무 많아요.';
+    return undefined;
+  }
+
   /** Submit directly to the SDK without stopping the active turn or draining the local FIFO. */
-  steer(text: string): boolean {
+  steer(text: string, onReceipt?: SteerReceipt): boolean {
     const value = text.trim();
-    if (!this.pending || !this.busy || !this.canSteer || this.interrupted || this.dead ||
-        !value || value.startsWith('/') || this.steerIds.size >= 16) return false;
+    if (this.steerUnavailableReason() || !value || value.startsWith('/')) return false;
     const id = randomUUID();
     try {
       this.o.tracker.assertWithinBudget();
@@ -282,12 +292,12 @@ export class AgentSession {
         message: { role: 'user', content: this.withPermissionReminder(value) },
         parent_tool_use_id: null,
       } as SDKUserMessage);
-    } catch {
+    } catch (error) {
+      this.out(ui.warn(`Steer 전송 실패: ${error instanceof Error ? error.message : String(error)}\n`));
       return false;
     }
-    const sequence = ++this.steerSequence;
-    this.steerIds.set(id, sequence);
-    this.out(ui.dim(`\nSteer #${sequence} · SDK에 전송 · 처리 결과 확인 중\n`));
+    this.steerIds.set(id, onReceipt);
+    onReceipt?.(id, 'pending');
     return true;
   }
 
@@ -540,13 +550,10 @@ export class AgentSession {
     this.turnError ??= error;
     this.interrupted = false;
     for (const id of ids) {
-      const sequence = this.steerIds.get(id);
-      if (sequence === undefined) continue;
+      if (!this.steerIds.has(id)) continue;
+      const receipt = this.steerIds.get(id);
       this.steerIds.delete(id);
-      const scope = forOriginal ? '같은 턴' : '후속 턴';
-      this.out(error
-        ? ui.warn(`\nSteer #${sequence} · ${scope} 결과에 포함됐지만 실행 실패\n`)
-        : ui.ok(`\nSteer #${sequence} · ${scope}에서 처리됨\n`));
+      receipt?.(id, forOriginal ? 'same-turn' : 'follow-up');
     }
     const outcome = { result: msg, turnCostUsd: this.o.tracker.sessionCost - this.turnStartCost, error: this.turnError };
     if (startupFailure || (this.rootResultReceived && !this.steerIds.size)) {

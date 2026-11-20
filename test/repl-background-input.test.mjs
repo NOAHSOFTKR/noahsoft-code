@@ -11,6 +11,7 @@ for(const term of ['xterm-256color','dumb'])test(`TTY ${term}: background 승인
  const waitFor=async(check)=>{const until=Date.now()+20000;while(!check()){if(Date.now()>until)throw new Error('TTY flow timeout: '+screen.slice(-1200));await new Promise(r=>setTimeout(r,20));}};
  try{
   const cfg=resolveConfig({model:'claude-sonnet-5-5',cwd:ws.work,budget:5,subagentTools:true});
+  cfg.ctrlEnterAction = 'queue';
   running=runRepl({apiKey:TEST_KEY,cfg,model:cfg.model,raw:true});await waitFor(()=>screen.includes('> '));
   assert.match(screen, /모델: claude-sonnet-5-5 · 권한: default · 남은 예산:/);
   assert.doesNotMatch(screen, /AutoCompact:/);
@@ -47,6 +48,8 @@ test(`Ink: busy 입력 FIFO와 ${shortcut} 중단 후 우선 전송`, {skip: sho
  try{
   if (shortcut === 'Windows Terminal') process.env.WT_SESSION = 'test-session';
   const cfg=resolveConfig({model:'claude-sonnet-5-5',cwd:ws.work,budget:5,subagentTools:true});
+  cfg.ctrlEnterAction = shortcut === 'Windows Terminal' ? 'steer' : 'queue';
+  cfg.shiftEnterAction = 'interrupt';
   if (shortcut === 'Ctrl+G') cfg.interruptKey = 'ctrl+g';
   running=runRepl({apiKey:TEST_KEY,cfg,model:cfg.model,raw:true});await waitFor(()=>screen.includes('> '));
   if (shortcut === 'Windows Terminal') {
@@ -54,7 +57,24 @@ test(`Ink: busy 입력 FIFO와 ${shortcut} 중단 후 우선 전송`, {skip: sho
    assert.ok(!screen.includes('\x1b[?u'));
   }
   input.write('SLOW');input.write('\x1b[27;5;13~');await waitFor(()=>prompts().includes('SLOW'));
-  input.write('QUEUED_NEXT');input.write(shortcut === 'Windows Terminal' ? '\x1b[13;133u' : '\x1b[13;5u');await waitFor(()=>screen.includes('전송 대기 1개'));
+  if (shortcut === 'Windows Terminal') {
+   const command = async (value, response) => {
+    input.write(value); await new Promise(r => setTimeout(r, 30)); input.write('\r');
+    await waitFor(() => screen.includes(response));
+   };
+   await command('/config', '현재 입력 설정');
+   await command('/setting set steerEnabled off', 'steerEnabled에는 true 또는 false');
+   assert.equal(cfg.steerEnabled, true);
+   await command('/setting set steerEnabled false', '설정 저장 및 적용 · steerEnabled = false');
+   assert.equal(cfg.steerEnabled, false);
+   assert.equal(JSON.parse(fs.readFileSync(ws.home+'/config.json','utf8')).steerEnabled, false);
+   process.env.CVP_HOME = ws.home + '/unwritable';
+   fs.mkdirSync(process.env.CVP_HOME + '/config.json', {recursive:true});
+   await command('/config set steerEnabled true', 'unwritable');
+   process.env.CVP_HOME = ws.home;
+   assert.equal(cfg.steerEnabled, false);
+  }
+  input.write('QUEUED_NEXT');await new Promise(r=>setTimeout(r,30));input.write(shortcut === 'Windows Terminal' ? '\x1b[13;133u' : '\x1b[13;5u');await waitFor(()=>screen.includes('[다음 턴 대기 중] QUEUED_NEXT'));
   assert.ok(!prompts().includes('QUEUED_NEXT'),'실행 중에는 후속 입력을 큐에 보관');
   input.write('PRIORITY_NOW');input.write(sequence);
   await waitFor(()=>prompts().includes('QUEUED_NEXT'));
