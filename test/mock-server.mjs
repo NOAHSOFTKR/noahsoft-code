@@ -101,6 +101,7 @@ export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels 
           return res.end(JSON.stringify({ id, type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 } }));
         }
         if (!isMain) return sse(res, [start, ...text('Mock title'), ...end('end_turn')]);
+        if (JSON.stringify(json.messages).includes('LOOP_TOOLS')) return sse(res, [start, ...tool('Read', { file_path: `${cwd}/README.md` }), ...end('tool_use')]);
         if (!hasToolResult && lastText.includes('RUN_HTTP_MCP') && toolNames.includes('mcp__remote__hello')) {
           return sse(res, [start, ...tool('mcp__remote__hello', {}), ...end('tool_use')]);
         }

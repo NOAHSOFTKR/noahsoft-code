@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseEnv } from 'node:util';
+import { SUBAGENT_IDLE_SECONDS, SUBAGENT_MAX_TURNS } from './subagents.js';
 import { parsePermissionMode, type CvpPermissionMode } from './permissions.js';
 
 /** CLI 전용 홈 디렉터리. CVP_HOME으로 바꿀 수 있다. */
@@ -80,6 +81,9 @@ export interface FileConfig {
   turnDetails?: boolean;
   /** 보낸 프롬프트를 작업 폴더별로 디스크에 보관한다(↑ 회수용). false면 읽지도 쓰지도 않는다. */
   promptHistory?: boolean;
+  /** 서브에이전트 한 번 실행의 턴 한도(기본 60, 0=없음)와 무응답 중단 시간(초, 기본 900, 0=끔). */
+  subagentMaxTurns?: number;
+  subagentIdleSeconds?: number;
   interruptKey?: InterruptKey;
   enterAction?: InputAction;
   ctrlEnterAction?: InputAction;
@@ -105,6 +109,8 @@ const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mo
   workspaceMode: 'boolean',
   keymap: 'keymap',
   turnDetails: 'boolean',
+  subagentMaxTurns: 'number',
+  subagentIdleSeconds: 'number',
   promptHistory: 'boolean',
   interruptKey: 'interruptKey',
   enterAction: 'inputAction',
@@ -228,6 +234,8 @@ export interface ResolvedConfig {
   keymap: Keymap;
   turnDetails: boolean;
   promptHistory: boolean;
+  subagentMaxTurns: number;
+  subagentIdleSeconds: number;
   interruptKey?: InterruptKey;
   enterAction: InputAction;
   ctrlEnterAction: InputAction;
@@ -295,6 +303,12 @@ export function resolveConfig(flags: { supervised?: boolean; subagentTools?: boo
   else if (file.permissionMode) [permissionMode, permissionModeSource] = [parsePermissionMode(file.permissionMode), 'config'];
 
   const { enterAction, ctrlEnterAction, shiftEnterAction } = resolveEnterActions(file);
+  const limit = (key: 'subagentMaxTurns' | 'subagentIdleSeconds', fallback: number) => {
+    const value = file[key];
+    if (value === undefined) return fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error(`${key}에는 0 이상의 숫자가 필요합니다.`);
+    return Math.floor(value);
+  };
   for (const key of ['slashEnterSubmit', 'steerEnabled', 'turnDetails', 'promptHistory'] as const) {
     if (file[key] !== undefined && typeof file[key] !== 'boolean') {
       throw new Error(`${key}에는 true 또는 false가 필요합니다.`);
@@ -305,6 +319,8 @@ export function resolveConfig(flags: { supervised?: boolean; subagentTools?: boo
     keymap: parseKeymap(file.keymap ?? 'default'),
     turnDetails: file.turnDetails ?? false,
     promptHistory: file.promptHistory ?? true,
+    subagentMaxTurns: limit('subagentMaxTurns', SUBAGENT_MAX_TURNS),
+    subagentIdleSeconds: limit('subagentIdleSeconds', SUBAGENT_IDLE_SECONDS),
     workspaceMode: file.workspaceMode === true,
     interruptKey: file.interruptKey === undefined ? undefined : parseInterruptKey(file.interruptKey),
     enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit: file.slashEnterSubmit ?? true,

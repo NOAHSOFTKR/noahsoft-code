@@ -47,6 +47,9 @@ export type SteerReceipt = (id: string, status: SteerReceiptStatus) => void;
 export interface AgentSessionOptions {
   /** 턴 종료 뒤 Steer 처리 확인을 기다리는 시간(ms). 기본 15초. */
   steerConfirmMs?: number;
+  /** 서브에이전트 턴 한도(0=없음)와 무응답 한도(초, 0=끔). 생략하면 기본값. */
+  subagentMaxTurns?: number;
+  subagentIdleSeconds?: number;
   apiKey: string;
   model: string;
   effort?: Options['effort'];
@@ -166,7 +169,7 @@ export class AgentSession {
     this.agentTools ??= new AgentTools({ apiKey: o.apiKey, cwd: o.cwd, guard: o.guard, model: () => this.activeModel, effort: o.effort, tracker: o.tracker,
       permState: o.permState, queue: this.permissionQueue, ask: o.ask, sandbox: o.sandbox,
       beforePrompt: () => { this.spinner.stop(); this.md.flush(); }, write: this.out,
-      agentsEnabled: !!o.subagentTools, tasks: this.backgroundTasks, todos: this.todos,
+      agentsEnabled: !!o.subagentTools, maxTurns: o.subagentMaxTurns, idleMs: o.subagentIdleSeconds === undefined ? undefined : o.subagentIdleSeconds * 1000, tasks: this.backgroundTasks, todos: this.todos,
       notice: (text)=>this.notice(text),listTasks:()=>this.listTasks(),readTask:(id)=>this.taskStatus(id),stopTask:(id)=>this.stopTask(id),
     });
     return {
@@ -184,7 +187,7 @@ export class AgentSession {
           cvp_progress: todoServer(this.todos, 'main', (text) => this.notice(text)),
         } : {}),
       },
-      agents: o.subagentTools ? undefined : subagentDefinitions(o.effort),
+      agents: o.subagentTools ? undefined : subagentDefinitions(o.effort, o.subagentMaxTurns),
       disallowedTools: ['Agent(fork)'],
       // 파일 시스템 설정(~/.claude/settings.json, 프로젝트 .claude/)을 읽지 않음: 권한 규칙·훅·apiKeyHelper 격리
       settingSources: [],

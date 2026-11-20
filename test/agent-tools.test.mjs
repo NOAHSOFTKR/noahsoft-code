@@ -112,3 +112,74 @@ test('서브에이전트 별도 예산 없음: 작은 세션 한도에도 결과
     if(oldHome===undefined)delete process.env.CVP_HOME;else process.env.CVP_HOME=oldHome;
   }
 });
+
+test('서브에이전트 제한: 진행 중이면 오래 걸려도 유지, 멈춘 경우만 중단, 턴 한도 후 이어서 진행', { timeout: 120_000 }, async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const mock = await startMock({ beforeNoToolResponse: () => gate });
+  const ws = tempWorkspace();
+  const oldBase = process.env.ANTHROPIC_BASE_URL, oldHome = process.env.CVP_HOME;
+  process.env.ANTHROPIC_BASE_URL = mock.url; process.env.CVP_HOME = ws.home;
+  const idleMs = 2500;
+  let asked = 0;
+  const manager = new AgentTools({ apiKey: TEST_KEY, cwd: ws.work, guard: new PathGuard(ws.work), model: () => 'claude-sonnet-5-5', tracker: new CostTracker(undefined, 5),
+    permState: newPermissionState(), queue: new PermissionQueue(), sandbox: false, idleMs, maxTurns: 3,
+    // The user takes longer to answer than the idle limit.
+    ask: async () => { asked++; await new Promise(resolve => setTimeout(resolve, idleMs * 2)); return 'y'; } });
+  try {
+    // 1. A run that keeps streaming outlives several idle windows (the old limit was wall-clock time).
+    const streaming = manager.spawn('explorer', 'SLOW');
+    // 2. Waiting for the user is not idleness.
+    const approving = manager.spawn('explorer', 'WRITE_FILE');
+    // 3. A stalled model call is the only thing the watchdog stops.
+    const stalled = manager.spawn('reviewer', 'STEER_NO_TOOL_ROOT');
+    const stalledView = await manager.wait(stalled.agent_id, idleMs * 6);
+    assert.equal(stalledView.status, 'interrupted');
+    assert.match(stalledView.error, /응답이나 도구 진행이 없어 중단/);
+    assert.match(stalledView.error, /send_message/);
+    const approved = await manager.wait(approving.agent_id, idleMs * 6);
+    assert.equal(approved.status, 'completed', approved.error);
+    assert.equal(asked, 1);
+    await new Promise(resolve => setTimeout(resolve, idleMs * 1.5));
+    assert.equal((await manager.wait(streaming.agent_id, 0)).status, 'running', 'still running after more than three idle windows');
+    assert.equal((await manager.stopOne(streaming.agent_id)).status, 'interrupted');
+
+    // 4. Hitting the turn limit stops with a resumable agent rather than a dead one.
+    const looping = manager.spawn('explorer', 'LOOP_TOOLS');
+    const limited = await manager.wait(looping.agent_id, 60_000);
+    assert.equal(limited.status, 'error');
+    assert.match(limited.error, /턴 한도\(3\)에 도달/);
+    assert.match(limited.error, /send_message/);
+    assert.equal(manager.send(looping.agent_id, '계속').status, 'running', 'the same agent accepts follow-up work');
+    await manager.stopOne(looping.agent_id);
+  } finally {
+    release();
+    await manager.close();
+    mock.server.closeAllConnections(); mock.server.close();
+    if (oldBase === undefined) delete process.env.ANTHROPIC_BASE_URL; else process.env.ANTHROPIC_BASE_URL = oldBase;
+    if (oldHome === undefined) delete process.env.CVP_HOME; else process.env.CVP_HOME = oldHome;
+  }
+});
+
+test('서브에이전트 제한 설정: 기본값·저장·검증·SDK 정의 반영', async () => {
+  const fs = await import('node:fs');
+  const { resolveConfig, setConfigValue, saveFileConfig } = await import('../dist/config.js');
+  const { subagentDefinitions, SUBAGENT_MAX_TURNS, SUBAGENT_IDLE_SECONDS } = await import('../dist/subagents.js');
+  const saved = process.env.CVP_HOME, ws = tempWorkspace(); process.env.CVP_HOME = ws.home;
+  try {
+    assert.ok(SUBAGENT_MAX_TURNS > 12 && SUBAGENT_IDLE_SECONDS > 600, 'defaults no longer cut ordinary long work and outlast the longest shell command');
+    assert.deepEqual([resolveConfig({}).subagentMaxTurns, resolveConfig({}).subagentIdleSeconds], [SUBAGENT_MAX_TURNS, SUBAGENT_IDLE_SECONDS]);
+    setConfigValue('subagentMaxTurns', '200'); setConfigValue('subagentIdleSeconds', '0');
+    assert.deepEqual([resolveConfig({}).subagentMaxTurns, resolveConfig({}).subagentIdleSeconds], [200, 0]);
+    assert.throws(() => setConfigValue('subagentMaxTurns', '-1'), /0 이상/);
+    assert.throws(() => setConfigValue('subagentIdleSeconds', 'soon'), /0 이상/);
+    saveFileConfig({ subagentMaxTurns: 'many' });
+    assert.throws(() => resolveConfig({}), /subagentMaxTurns/);
+    for (const agent of Object.values(subagentDefinitions('high'))) assert.equal(agent.maxTurns, SUBAGENT_MAX_TURNS);
+    for (const agent of Object.values(subagentDefinitions('high', 200))) assert.equal(agent.maxTurns, 200);
+    for (const agent of Object.values(subagentDefinitions('high', 0))) assert.equal(agent.maxTurns, undefined, '0 means no turn limit; the session budget still applies');
+  } finally {
+    if (saved === undefined) delete process.env.CVP_HOME; else process.env.CVP_HOME = saved;
+    fs.rmSync(ws.base, { recursive: true, force: true });
+  }
+});

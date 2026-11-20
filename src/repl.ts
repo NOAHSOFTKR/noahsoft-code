@@ -184,6 +184,8 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       model,
       effort: cfg.effort,
       subagentTools: cfg.subagentTools,
+      subagentMaxTurns: cfg.subagentMaxTurns,
+      subagentIdleSeconds: cfg.subagentIdleSeconds,
       cwd: cfg.cwd,
       resume,
       continueLast,

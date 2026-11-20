@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { buildAgentEnv } from './auth.js';
 import { CostTracker, type ModelTotals, type SdkModelUsage } from './cost.js';
 import { PathGuard, pathGuardHook, childPermissionState, makeCanUseTool, PermissionQueue, type PermissionState, type CvpPermissionMode, type Asker } from './permissions.js';
-import { SUBAGENT_TOOLS, subagentDefinitions } from './subagents.js';
+import { SUBAGENT_IDLE_SECONDS, SUBAGENT_MAX_TURNS, SUBAGENT_TOOLS, subagentDefinitions } from './subagents.js';
 
 type Worker = { id: string; role: 'explorer' | 'reviewer'; status: 'running' | 'completed' | 'error' | 'interrupted'; result?: string; error?: string; sessionId?: string; q?: Query; done?: Promise<void>; abort?: AbortController; permissions: PermissionState; background: boolean };
 export const BACKGROUND_TOOL_NAMES = ['list_tasks','task_status','stop_task'].map(name=>`mcp__cvp_agents__${name}`);
@@ -15,7 +15,7 @@ export const AGENT_TOOL_NAMES = ['spawn_agent', 'send_message', 'wait_agent'].ma
 export class AgentTools {
   private workers = new Map<string, Worker>();
   private closed = false;
-  constructor(private o: { apiKey: string; cwd: string; guard: PathGuard; model: () => string; effort?: Options['effort']; tracker: CostTracker; permState: PermissionState; queue: PermissionQueue; ask?: Asker; beforePrompt?: () => void; write?: (s: string) => void; sandbox: boolean; agentsEnabled?: boolean; tasks?: BackgroundTasks; todos?: TodoList; notice?: (text:string)=>void; listTasks?:()=>unknown; readTask?:(id:string)=>unknown|Promise<unknown>; stopTask?:(id:string)=>unknown|Promise<unknown> }) {}
+  constructor(private o: { apiKey: string; cwd: string; guard: PathGuard; model: () => string; effort?: Options['effort']; tracker: CostTracker; permState: PermissionState; queue: PermissionQueue; ask?: Asker; beforePrompt?: () => void; write?: (s: string) => void; sandbox: boolean; maxTurns?: number; idleMs?: number; agentsEnabled?: boolean; tasks?: BackgroundTasks; todos?: TodoList; notice?: (text:string)=>void; listTasks?:()=>unknown; readTask?:(id:string)=>unknown|Promise<unknown>; stopTask?:(id:string)=>unknown|Promise<unknown> }) {}
 
   private view(w: Worker) { return { agent_id: w.id, role: w.role, status: w.status, result: w.result, error: w.error, permission_mode: w.permissions.mode, background: w.background,
     remaining_budget_usd: this.o.tracker.remainingUsd, budget_limit_usd: this.o.tracker.limitUsd,
@@ -62,26 +62,43 @@ export class AgentTools {
     const tracker = this.o.tracker.createChildTracker(w.sessionId);
     const before = tracker.sessionCost;
     const byModelBefore = structuredClone(tracker.ledger.byModel);
-    const timer = w.background ? undefined : setTimeout(() => { w.error = '서브에이전트 실행 제한 시간(120초)을 초과했습니다.'; w.abort?.abort(); w.q?.close(); }, 120000);
+    // 전체 실행 시간에는 한도를 두지 않는다. 진행이 완전히 멈춘 경우에만 끊고, 사용자 승인을 기다리는 시간은 세지 않는다.
+    const idleMs = this.o.idleMs ?? SUBAGENT_IDLE_SECONDS * 1000;
+    const maxTurns = this.o.maxTurns ?? SUBAGENT_MAX_TURNS;
+    let lastActivity = Date.now();
+    let waitingForUser = 0;
+    const timer = w.background || idleMs <= 0 ? undefined : setInterval(() => {
+      if (waitingForUser > 0) { lastActivity = Date.now(); return; }
+      if (Date.now() - lastActivity < idleMs) return;
+      w.error = `서브에이전트가 ${Math.round(idleMs / 1000)}초 동안 응답이나 도구 진행이 없어 중단했습니다. 대화는 보존되어 있어 send_message로 같은 agent_id에 이어서 지시할 수 있습니다.`;
+      w.abort?.abort(); w.q?.close();
+    }, Math.max(50, Math.min(1000, idleMs / 4)));
+    timer?.unref();
     let received = false;
     try {
+      const canUseTool = makeCanUseTool({ guard: this.o.guard, state: w.permissions, queue: this.o.queue, ask: this.o.ask,
+        beforePrompt: this.o.beforePrompt, allowModeChange: false,
+        write: (text) => this.o.write?.(`[서브에이전트 ${w.id}] ${text}`),
+      });
       const definition = subagentDefinitions(this.o.effort)[w.role];
       const guardHook = pathGuardHook(this.o.guard, w.permissions);
       const q = w.q = query({ prompt: message, options: {
         model: this.o.model(), effort: this.o.effort, cwd: this.o.cwd, env: { ...buildAgentEnv(this.o.apiKey), ENABLE_TOOL_SEARCH: 'false' },
         resume: w.sessionId, tools: SUBAGENT_TOOLS.filter(name=>!name.startsWith('mcp__')),
         ...(this.o.todos?{mcpServers:{cvp_progress:todoServer(this.o.todos,w.id,this.o.notice)}}:{}),
-        settingSources: [], permissionMode: 'default', maxTurns: 12,
+        settingSources: [], permissionMode: 'default', maxTurns: maxTurns > 0 ? maxTurns : undefined, includePartialMessages: true,
         additionalDirectories: this.o.guard.roots.slice(1), systemPrompt: `${definition.prompt}\nAssigned permission mode: ${w.permissions.mode}. Parent supervision confirmed: ${w.permissions.supervised === true}. Runtime permission checks remain authoritative.`,
         abortController: w.abort,
         hooks: { PreToolUse: [{ onFailure: 'block', hooks: [(input, id, opts) => guardHook({ ...input, agent_id: w.id }, id, opts)] }] },
         sandbox: this.o.sandbox ? { enabled: true, failIfUnavailable: false } : undefined,
-        canUseTool: makeCanUseTool({ guard: this.o.guard, state: w.permissions, queue: this.o.queue, ask: this.o.ask,
-          beforePrompt: this.o.beforePrompt, allowModeChange: false,
-          write: (text) => this.o.write?.(`[서브에이전트 ${w.id}] ${text}`),
-        }),
+        canUseTool: async (...args) => {
+          waitingForUser++;
+          try { return await canUseTool(...args); } finally { waitingForUser--; lastActivity = Date.now(); }
+        },
       } });
       for await (const msg of q) {
+        lastActivity = Date.now();
+        if (msg.type !== 'system' && msg.type !== 'result') continue;
         if(msg.type==='system')this.o.tasks?.observe(w.id,msg,(id)=>q.stopTask(id));
         if (msg.type === 'system' && msg.subtype === 'init') {
           if (msg.apiKeySource !== 'ANTHROPIC_API_KEY') throw new Error('서브에이전트 인증 출처가 올바르지 않습니다.');
@@ -90,6 +107,7 @@ export class AgentTools {
         if (msg.type === 'result') {
           received = true;
           tracker.onResult(msg.session_id, msg.total_cost_usd, msg.modelUsage as unknown as Record<string, SdkModelUsage>);
+          if (msg.subtype === 'error_max_turns') throw new Error(`턴 한도(${maxTurns})에 도달해 멈췄습니다. 지금까지의 작업과 대화는 보존되어 있습니다. send_message로 같은 agent_id에 이어서 진행하도록 지시하거나, 사용자가 cvp config set subagentMaxTurns <값>으로 한도를 바꿀 수 있습니다.`);
           if (msg.subtype !== 'success' || msg.is_error) throw new Error(`서브에이전트 실행 실패: ${msg.subtype}`);
           w.result = msg.result.slice(0, 32000);
 
@@ -101,7 +119,7 @@ export class AgentTools {
       w.status = w.abort?.signal.aborted ? 'interrupted' : 'error';
       w.error ??= (err as Error).message;
     } finally {
-      if (timer) clearTimeout(timer);
+      if (timer) clearInterval(timer);
       await this.o.tasks?.stopAll(w.id);
       try { w.q?.close(); } catch { /* already closed */ }
       w.q = undefined;
