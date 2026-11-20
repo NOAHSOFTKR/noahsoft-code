@@ -8,7 +8,7 @@ import { listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { AgentSession } from './agent.js';
 import { maskKey } from './auth.js';
 import { BudgetExceededError, CostTracker, loadLedger } from './cost.js';
-import { setConfigValue, type ResolvedConfig } from './config.js';
+import { loadFileConfig, resolveEnterActions, setConfigValue, type ResolvedConfig } from './config.js';
 import { apiClient, listModels, probeModel } from './models.js';
 import { CYCLE_MODES, MODE_INFO, newPermissionState, parsePermissionMode, PathGuard, PERMISSION_MODES, type CvpPermissionMode } from './permissions.js';
 import { ui } from './render.js';
@@ -23,11 +23,14 @@ export interface ReplContext {
 }
 
 const LIVE_SETTINGS = {
+  keymap: 'default | legacy',
   enterAction: 'newline | queue | interrupt | steer',
   ctrlEnterAction: 'newline | queue | interrupt | steer',
   shiftEnterAction: 'newline | queue | interrupt | steer',
   slashEnterSubmit: 'true | false',
   steerEnabled: 'true | false',
+  interruptKey: 'ctrl+g | ctrl+k | ctrl+u',
+  turnDetails: 'true | false',
 } as const;
 type LiveSetting = keyof typeof LIVE_SETTINGS;
 
@@ -41,6 +44,7 @@ ${chalk.bold('내부 명령어')}
   /config, /setting  입력 설정 보기 및 즉시 변경
   /status            상태 패널 표시·숨기기 (파이프에서는 상태 출력)
   /usage             토큰 사용량 및 예상 비용
+  /budget [USD]      세션 예산 조회 / 이 세션의 한도 변경
   /context /autocompact /cache  압축 여유·캐시 추정 상태
   /compact [지침]    현재 대화 수동 요약·압축
   /todos             에이전트 할 일과 진행도
@@ -52,11 +56,15 @@ ${chalk.bold('내부 명령어')}
   /exit              CLI 종료
 
 ${chalk.bold('입력')}
-  기본 Enter: 전송/대기열 · Ctrl+Enter: 작업 중 Steer, 대기 중 전송 · Shift+Enter: 줄바꿈 (TTY)
-  추가 끼어들기 키: cvp config set interruptKey ctrl+g (ctrl+k, ctrl+u 가능)
-  /config set enterAction/ctrlEnterAction/shiftEnterAction/steerEnabled <값> 으로 즉시 변경 · 한 줄 /명령은 Enter 실행\n  줄 끝 \\ 연결 입력은 파이프에서 유지, Shift+Tab 으로 권한 모드 전환(default → acceptEdits → plan)
+  Enter: 전송(작업 중이면 중단 없이 대기열에 추가) · Shift+Enter: 줄바꿈 · Esc: 현재 작업 중단 (TTY)
+  Ctrl+Enter: 작업 중 Steer, 대기 중 전송 · 빈 입력창 ↑: 마지막 대기 요청 회수·수정 · Alt+Q: 대기 목록 선택
+  중단 후 전송은 별도 동작: /config set interruptKey ctrl+g (ctrl+k, ctrl+u 가능)
+  이전 키 배치 복구: /config set keymap legacy (Enter 줄바꿈 · Ctrl+Enter 전송 · Shift+Enter 중단 후 전송)
+  /config 로 키 설정 확인·즉시 변경 · 한 줄 /명령은 Enter 실행\n  줄 끝 \\ 연결 입력은 파이프에서 유지, Shift+Tab 으로 권한 모드 전환(default → acceptEdits → plan)
   Ctrl+C 로 실행 중단, 대기 중 Ctrl+C 두 번 또는 Ctrl+D 로 종료
 `;
+
+const budgetHelp = '  이 세션 한도 변경: /budget <USD> (대화 유지) · 기본값 저장: cvp config set budget <USD> · 새 세션: /clear';
 
 function fmtUsd(n: number): string {
   return `$${n.toFixed(n < 0.01 ? 5 : 4)}`;
@@ -76,6 +84,8 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     interactive.shiftEnterAction = cfg.shiftEnterAction;
     interactive.slashEnterSubmit = cfg.slashEnterSubmit;
     interactive.steerEnabled = cfg.steerEnabled;
+    interactive.escInterrupt = cfg.keymap !== 'legacy';
+    interactive.interruptKey = cfg.interruptKey;
     interactive.changed();
   };
   const configure = (arg: string) => {
@@ -83,7 +93,8 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     if (!tokens.length) {
       write('현재 입력 설정 · /config set <항목> <값>\n' +
         (Object.keys(LIVE_SETTINGS) as LiveSetting[]).map(key =>
-          `  ${key} = ${cfg[key]} (${LIVE_SETTINGS[key]})`).join('\n') + '\n' +
+          `  ${key} = ${cfg[key] ?? '(없음)'} (${LIVE_SETTINGS[key]})`).join('\n') + '\n' +
+        (cfg.keymap === 'legacy' ? '  legacy 키 배치: Esc는 작업을 중단하지 않아요. Ctrl+C로 중단하세요.\n' : '  Esc는 현재 작업만 중단하고 대기 요청은 유지해요.\n') +
         (!cfg.steerEnabled ? '  Steer가 꺼져 있어 Ctrl+Enter는 일반 전송으로 동작해요.\n' : ''));
       return;
     }
@@ -97,6 +108,8 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       }
       const saved = setConfigValue(key, value);
       Object.assign(cfg, { [saved.key]: saved.value });
+      // Switching the keymap re-derives every Enter key the user has not set individually.
+      if (saved.key === 'keymap') Object.assign(cfg, resolveEnterActions(loadFileConfig()));
       applyInputSettings();
       write(`설정 저장 및 적용 · ${saved.key} = ${saved.value}\n`);
     } catch (error) {
@@ -242,7 +255,6 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       `남은 예산: ${fmtUsd(tracker.remainingUsd)}${tracker.ledger.usageIncomplete ? ' (추정)' : ''}`,
     ];
     interactive.onInterrupt = onSigint;
-    interactive.interruptKey = cfg.interruptKey;
     interactive.onSteer = (text, onReceipt) => {
       try {
         return session.steerUnavailableReason() ?? session.steer(text, onReceipt);
@@ -294,10 +306,10 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       `Model: ${chalk.bold(model)}\n` +
       `Authentication: API Key ${ui.dim(`(${maskKey(ctx.apiKey)})`)}\n` +
       `Workspace: ${cfg.cwd}\n` +
-      `Budget: ${fmtUsd(cfg.maxSessionCostUsd)} / session ${ui.dim('(CLI 자체 추정 한도 — 실제 청구 차단을 보장하지 않음)')}\n` +
+      `Budget: ${fmtUsd(cfg.maxSessionCostUsd)} / session ${ui.dim('(CLI 자체 추정 한도 — 실제 청구 차단을 보장하지 않음 · 변경: /budget <USD>)')}\n` +
       `Permission mode: ${chalk.bold(permState.mode)} ${ui.dim(`— ${MODE_INFO[permState.mode].desc}`)}\n` +
       (ctx.resume ? `Resume: ${ctx.resume}\n` : '') +
-      ui.dim(`/help · Enter=${cfg.enterAction} / Ctrl+Enter=${cfg.ctrlEnterAction} / Shift+Enter=${cfg.shiftEnterAction} (승인 질문은 Enter)\n`),
+      ui.dim(`/help · Enter=${cfg.enterAction} / Ctrl+Enter=${cfg.ctrlEnterAction} / Shift+Enter=${cfg.shiftEnterAction}${cfg.keymap === 'legacy' ? ' (legacy)' : ' / Esc=작업 중단'} (승인 질문은 Enter)\n`),
   );
 
   const listRecent = async () => {
@@ -401,6 +413,23 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
           .filter(Boolean)
           .join('\n') + '\n',
       );
+    },
+    async budget(arg) {
+      const value = arg.trim().replace(/^\$/, '');
+      if (!value) {
+        write(`세션 예산: ${fmtUsd(tracker.sessionCost)} 사용 / 한도 ${fmtUsd(cfg.maxSessionCostUsd)} · 남은 예산 ${fmtUsd(tracker.remainingUsd)}\n` + ui.dim(budgetHelp + '\n'));
+        return;
+      }
+      const limit = Number(value);
+      if (!Number.isFinite(limit) || limit < 0) throw new Error('사용법: /budget <0 이상의 USD 금액>');
+      // The SDK process received its own cap at startup, so the same conversation is reopened with the new limit.
+      const id = session.sessionId;
+      await session.close();
+      cfg.maxSessionCostUsd = limit;
+      newSession(id);
+      write(ui.ok(`✔ 이 세션의 예산 한도를 ${fmtUsd(limit)} 로 변경했습니다. 남은 예산 ${fmtUsd(tracker.remainingUsd)}${id ? ' · 대화는 그대로 이어집니다.' : ''}\n`) +
+        (tracker.remainingUsd <= 0 ? ui.warn('  이미 사용한 비용 이하라서 요청은 계속 차단됩니다.\n') : '') +
+        ui.dim(`  다음 실행에도 적용: cvp config set budget ${limit}\n`));
     },
     async clear() {
       await session.close();
@@ -552,23 +581,23 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
         if (outcome.error) write(ui.err(`\n✖ ${outcome.error}\n`));
         const r = outcome.result;
         const last = tracker.ledger.requests.at(-1);
-        write(
-          ui.dim(
-            `\n─ 이번 턴 ${fmtUsd(outcome.turnCostUsd)}` +
+        const incomplete = tracker.ledger.usageIncomplete ? ' (미집계 비용 있음)' : '';
+        const seconds = r ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : '';
+        // One line by default. Token, compaction and cache details stay in /usage and /context.
+        write(ui.dim(cfg.turnDetails
+          ? `\n─ 이번 턴 ${fmtUsd(outcome.turnCostUsd)}` +
               (last ? ` · 마지막 요청 in ${last.inputTokens}/out ${last.outputTokens} 토큰` : '') +
-              ` · 세션 누적 ${fmtUsd(tracker.sessionCost)} / ${fmtUsd(cfg.maxSessionCostUsd)} · 남은 예산 ${fmtUsd(tracker.remainingUsd)}${tracker.ledger.usageIncomplete ? ' (미집계 비용 있음)' : ''}` +
-              (r ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : '') +
-              '\n' + session.runtimeStatus.lines().join('\n') + '\n',
-          ),
-        );
+              ` · 세션 누적 ${fmtUsd(tracker.sessionCost)} / ${fmtUsd(cfg.maxSessionCostUsd)} · 남은 예산 ${fmtUsd(tracker.remainingUsd)}${incomplete}${seconds}` +
+              '\n' + session.runtimeStatus.lines().join('\n') + '\n'
+          : `\n─ 이번 턴 ${fmtUsd(outcome.turnCostUsd)} · 누적 ${fmtUsd(tracker.sessionCost)} / ${fmtUsd(cfg.maxSessionCostUsd)}${incomplete}${seconds}\n`));
         if (tracker.sessionCost >= cfg.maxSessionCostUsd) {
-          write(ui.warn('⚠ 세션 예산 한도에 도달했습니다. 추가 요청은 차단됩니다(/clear 로 새 세션 시작 또는 한도 조정).\n'));
+          write(ui.warn('⚠ 세션 예산 한도에 도달했습니다. 추가 요청은 차단됩니다. 대화 내용은 유지됩니다.\n') + ui.dim(budgetHelp + '\n'));
         }
         if (session.dead) {
           write(ui.err(`세션이 종료되었습니다: ${session.dead}\n/clear 로 새 세션을 시작할 수 있습니다.\n`));
         }
       } catch (err) {
-        if (err instanceof BudgetExceededError) write(ui.err(`✖ ${err.message}\n`));
+        if (err instanceof BudgetExceededError) write(ui.err(`✖ ${err.message}\n`) + ui.dim(budgetHelp + '\n'));
         else write(ui.err(`✖ ${err instanceof Error ? err.message : String(err)}\n`));
       }
     }

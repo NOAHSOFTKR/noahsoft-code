@@ -40,6 +40,7 @@ const commands: SlashCommand[] = [
   { name: 'mode', description: '현재 권한 확인 또는 변경', argument: modeArgument },
   { name: 'ui', description: '기존 화면과 작업 모드 사이 전환' },
   { name: 'usage', description: '토큰 사용량과 예상 비용 보기' },
+  { name: 'budget', description: '세션 예산 확인 또는 이 세션의 한도 변경', argument: { name: 'USD 금액', help: '새 한도(USD). 비워 두면 현재 예산을 표시해요.', kind: 'text' } },
   { name: 'context', description: '맥락과 압축 여유 확인' },
   { name: 'autocompact', description: '자동 압축 상태와 여유 확인' },
   { name: 'cache', description: '캐시 토큰과 재사용 추정치 보기' },

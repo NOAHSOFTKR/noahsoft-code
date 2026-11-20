@@ -12,6 +12,7 @@ for(const term of ['xterm-256color','dumb'])test(`TTY ${term}: background 승인
  try{
   const cfg=resolveConfig({model:'claude-sonnet-5-5',cwd:ws.work,budget:5,subagentTools:true});
   cfg.ctrlEnterAction = 'queue';
+  cfg.turnDetails = true;
   running=runRepl({apiKey:TEST_KEY,cfg,model:cfg.model,raw:true});await waitFor(()=>screen.includes('> '));
   assert.match(screen, /모델: claude-sonnet-5-5 · 권한: default · 남은 예산:/);
   assert.doesNotMatch(screen, /AutoCompact:/);

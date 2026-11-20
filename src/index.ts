@@ -37,7 +37,7 @@ ${chalk.bold('사용법')}
   cvp profile list | show <name> | delete <name>
   cvp profile run <name>            저장 설정으로 실행 (명령행 옵션으로 덮어쓰기)
   cvp mcp add|list|remove|header-env 외부 MCP 서버 관리
-  cvp config set <key> <value>     설정 저장 (effort, model, maxSessionCostUsd, permissionMode, sandbox, additionalDirectories, expectedOrgId, enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit, steerEnabled, interruptKey)
+  cvp config set <key> <value>     설정 저장 (effort, model, maxSessionCostUsd, permissionMode, sandbox, additionalDirectories, expectedOrgId, enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit, steerEnabled, interruptKey, keymap, turnDetails)
   cvp config get [key] | unset <key> | path
 
 ${chalk.bold('옵션')}
@@ -289,7 +289,7 @@ async function cmdPrint(prompt: string, cfg: ResolvedConfig, opts: { resume?: st
     if (o.error) code = o.result?.subtype === 'error_max_budget_usd' ? 6 : 1;
   } catch (err) {
     if (err instanceof BudgetExceededError) {
-      process.stderr.write(ui.err(`✖ ${err.message}\n`));
+      process.stderr.write(ui.err(`✖ ${err.message}\n`) + ui.dim('  한도 변경: --budget <USD> (이번 실행) 또는 cvp config set budget <USD> (기본값)\n'));
       code = 6;
     } else throw err;
   } finally {

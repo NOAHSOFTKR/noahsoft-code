@@ -143,7 +143,13 @@ cvp config set budget 2.5            # 세션 예산 저장
 | **[읽음 · 같은 턴]** | 추가 지시와 원래 요청이 하나의 턴 결과에 포함됐습니다. 예를 들어 도구 실행이 끝난 뒤 이어지는 모델 호출에서 지시가 전달될 수 있습니다. |
 | **[읽음 · 후속 턴]** | 원래 요청이 먼저 끝나고 추가 지시는 별도 턴에서 처리됐습니다. 도구를 호출하지 않고 원래 응답을 마친 경우가 이에 해당할 수 있습니다. |
 
-결과를 확인하지 못하면 **[처리 미확인]**으로 바뀝니다. 라벨은 로컬 화면에만 표시되며 SDK에 전송하는 본문이나 모델 대화 기록에 추가되지 않습니다. 읽음은 SDK 결과에서 처리한 턴을 확인했다는 뜻입니다. 지시가 어떻게 반영됐는지는 응답을 확인하세요.
+결과를 확인하지 못하면 **[처리 미확인]**으로 바뀝니다. 이 경우에도 세션은 종료되지 않고 다음 요청을 계속 보낼 수 있으며, 뒤늦게 처리 결과가 오면 **[읽음 · 후속 턴]**으로 바뀝니다. 세션이 끊겨 전달되지 않은 지시는 **[전달 실패]**로 구분합니다. 라벨은 로컬 화면에만 표시되며 SDK에 전송하는 본문이나 모델 대화 기록에 추가되지 않습니다. 읽음은 SDK 결과에서 처리한 턴을 확인했다는 뜻입니다. 지시가 어떻게 반영됐는지는 응답을 확인하세요.
+
+기본 키 배치는 **Enter 전송, Shift+Enter 줄바꿈, Esc 현재 작업 중단**입니다. 작업 중 Enter는 작업을 중단하지 않고 요청을 대기열에 추가하며, 대기 요청은 입력창 바로 위에 표시됩니다. 빈 입력창에서 ↑를 누르면 마지막 대기 요청을 회수해 수정하고 Enter로 다시 대기열에 넣습니다(Alt+Q로 목록에서 선택). Esc는 열려 있는 메뉴·명령 목록·대기 요청 편집을 먼저 닫고, 그 외에는 실행 중인 작업만 중단합니다. 초안과 대기 요청은 유지되고 대기 요청은 이어서 실행됩니다. 승인 질문 중에는 Esc가 동작하지 않습니다.
+
+중단 후 전송은 기본 키에 없는 별도 동작입니다. `interruptKey`(아래)나 `interrupt` 동작을 직접 지정한 키로만 실행됩니다.
+
+이전 키 배치(Enter 줄바꿈, Ctrl+Enter 전송, Shift+Enter 중단 후 전송, Esc 중단 없음)는 `cvp config set keymap legacy` 또는 실행 중 `/config set keymap legacy`로 복구합니다. `keymap`은 개별 키 설정이 없는 키의 기본값만 바꾸므로 `enterAction` 등을 따로 저장했다면 그 값이 우선합니다.
 
 작업 중에도 입력창을 사용할 수 있고 전송 대기 수를 확인합니다. 끼어들기는 중단 응답을 기다린 뒤 우선 실행하며 이미 수행된 파일 수정·명령의 효과를 되돌리지는 않습니다. 키 동작은 설정으로 바꿀 수 있습니다. `newline`은 줄바꿈, `queue`는 대기열 전송, `interrupt`는 중단 후 우선 전송, `steer`는 작업 중 지시 추가(대기 중 일반 전송)입니다.
 
@@ -156,7 +162,7 @@ cvp config set slashEnterSubmit true
 
 `slashEnterSubmit false`로 설정하면 슬래시 명령에도 Enter의 지정 동작을 적용합니다. 전송할 수 있도록 Enter 계열 키 중 적어도 하나는 `queue`, `interrupt`, `steer` 중 하나여야 합니다. 변경은 다음 실행부터 적용하며 `cvp config unset <설정키>`로 각 기본값을 복원합니다.
 
-CVP 실행 중에는 `/config` 또는 `/setting`으로 현재 입력 설정과 허용 값을 확인합니다. 예를 들어 `/config set ctrlEnterAction steer` 또는 `/config set steerEnabled false`로 저장한 설정은 즉시 적용됩니다. Enter 계열 동작과 `slashEnterSubmit`, `steerEnabled`를 실행 중에 바꿀 수 있습니다. `steerEnabled=false`이면 Alt+S로 지시를 보내지 않고, Ctrl+Enter는 일반 전송(작업 중이면 대기열)으로 동작합니다. 다시 켜면 저장된 Ctrl+Enter 동작이 적용됩니다.
+CVP 실행 중에는 `/config` 또는 `/setting`으로 현재 입력 설정과 허용 값을 확인합니다. 예를 들어 `/config set ctrlEnterAction steer` 또는 `/config set steerEnabled false`로 저장한 설정은 즉시 적용됩니다. `keymap`, Enter 계열 동작, `slashEnterSubmit`, `steerEnabled`, `interruptKey`, `turnDetails`를 실행 중에 바꿀 수 있습니다. `steerEnabled=false`이면 Alt+S로 지시를 보내지 않고, Ctrl+Enter는 일반 전송(작업 중이면 대기열)으로 동작합니다. 다시 켜면 저장된 Ctrl+Enter 동작이 적용됩니다.
 
 Windows Terminal 세션에서는 시작할 때 키보드 확장 모드를 바로 켜서 Enter, Ctrl+Enter, Shift+Enter를 구분합니다. 다른 터미널에서는 지원 여부를 자동 감지합니다. 이전에 Enter 계열 키 설정을 저장했다면 위의 명령으로 새 배치를 적용할 수 있습니다.
 
@@ -199,6 +205,8 @@ Bracketed Paste를 지원하는 터미널에서는 여러 줄 붙여넣기를 �
 - 예산 적용(이중):
   1. 세션 누적 예상 비용이 한도 이상이면 CLI가 **다음 요청을 보내기 전에** 막습니다.
   2. SDK `maxBudgetUsd`(남은 한도)로 진행 중인 턴도 제한합니다.
+- 한도에 도달하면 차단 메시지와 함께 복구 방법을 안내합니다. 대화 중에는 `/budget`으로 현재 예산을 확인하고 `/budget <USD>`로 이 세션의 한도만 바꿉니다(대화는 유지되며 같은 세션을 새 한도로 다시 엽니다). 기본값은 `cvp config set budget <USD>`, 한 번만 바꾸려면 `--budget <USD>`를 사용합니다. 한도 자체는 해제되지 않습니다.
+- 턴이 끝나면 `─ 이번 턴 $… · 누적 $… / $한도 · 시간` 한 줄만 출력합니다. 토큰·압축·캐시 상세는 `/usage`, `/context`에서 확인하거나 `/config set turnDetails true`로 매 턴 출력합니다.
 - Rate Limit, 과부하, 크레딧 부족 오류는 분류해 원인과 조치를 보여 줍니다. 재시도는 SDK의 재시도 정책을 따르며, 재시도할 때마다 화면에 표시합니다.
 - 크레딧 잔액을 조회하는 공식 API가 없으므로 **잔액은 표시하지 않습니다.** Console의 Billing에서 확인하세요.
 
@@ -293,7 +301,7 @@ spawn_agent/send_message/wait_agent 결과의 `remaining_budget_usd`에 남은 �
 `estimated_session_cost_usd`에 현재까지 집계한 예상 비용을 표시합니다.
 진행 중 비용은 제외되므로 `budget_includes_in_flight`는 false입니다.
 중단·실패로 최종 사용량을 받지 못하면 비용을 임의로 채우지 않고 `usage_complete: false`로 표시합니다.
-`/status`, `/usage`, 매 턴 완료 안내와 `-p --json`에서도 남은 예산을 확인할 수 있습니다.
+`/status`, `/usage`, `/budget`, 상단 요약 줄과 `-p --json`에서도 남은 예산을 확인할 수 있습니다.
 전체 세션 한도 도달이 확인되면 새 부모 요청과 새 자식 실행은 차단하지만,
 이미 실행 중인 자식에는 예산 상한을 적용하지 않으므로 동시 실행 중 전체 한도를 넘을 수 있습니다.
 남은 예산은 API 크레딧 잔액이 아닌 CLI 추정치입니다.

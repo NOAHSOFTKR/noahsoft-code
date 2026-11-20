@@ -7,6 +7,7 @@ export const STEER_LABELS: Record<SteerReceiptStatus, string> = {
   'same-turn': '읽음 · 같은 턴',
   'follow-up': '읽음 · 후속 턴',
   unconfirmed: '처리 미확인',
+  failed: '전달 실패',
 };
 
 /** Only the local display buffer owns these rows. Request text is sent separately. */

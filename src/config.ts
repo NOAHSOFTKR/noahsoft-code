@@ -24,6 +24,29 @@ export function agentConfigDir(): string {
 
 export type InputAction = 'newline' | 'queue' | 'interrupt' | 'steer';
 export const DEFAULT_ENTER_ACTIONS = { enterAction: 'queue', ctrlEnterAction: 'steer', shiftEnterAction: 'newline' } as const;
+/** 이전 키 배치: Enter=줄바꿈, Ctrl+Enter=전송, Shift+Enter=중단 후 전송, Esc는 작업을 중단하지 않음. */
+export const LEGACY_ENTER_ACTIONS = { enterAction: 'newline', ctrlEnterAction: 'queue', shiftEnterAction: 'interrupt' } as const;
+export type Keymap = 'default' | 'legacy';
+type EnterActions = Record<keyof typeof DEFAULT_ENTER_ACTIONS, InputAction>;
+
+function parseKeymap(value: unknown): Keymap {
+  if (value === 'default' || value === 'legacy') return value;
+  throw new Error('keymap에는 default 또는 legacy가 필요합니다.');
+}
+
+/** 개별 키 설정이 없으면 keymap의 기본 배치를 따른다. */
+export function resolveEnterActions(file: FileConfig): EnterActions {
+  const base = parseKeymap(file.keymap ?? 'default') === 'legacy' ? LEGACY_ENTER_ACTIONS : DEFAULT_ENTER_ACTIONS;
+  const actions = {
+    enterAction: parseInputAction(file.enterAction ?? base.enterAction),
+    ctrlEnterAction: parseInputAction(file.ctrlEnterAction ?? base.ctrlEnterAction),
+    shiftEnterAction: parseInputAction(file.shiftEnterAction ?? base.shiftEnterAction),
+  };
+  if (Object.values(actions).every(action => action === 'newline')) {
+    throw new Error('Enter 계열 키 중 적어도 하나에는 queue, interrupt, steer 중 하나의 전송 동작을 지정해야 합니다.');
+  }
+  return actions;
+}
 
 export type InterruptKey = 'ctrl+g' | 'ctrl+k' | 'ctrl+u';
 
@@ -35,6 +58,10 @@ function parseInterruptKey(value: unknown): InterruptKey {
 
 export interface FileConfig {
   workspaceMode?: boolean;
+  /** 키 배치 기본값. legacy는 이전 배치(Enter=줄바꿈)를 복구한다. */
+  keymap?: Keymap;
+  /** 턴이 끝날 때 토큰·압축·캐시 상세를 함께 출력한다. 기본은 한 줄 요약. */
+  turnDetails?: boolean;
   interruptKey?: InterruptKey;
   enterAction?: InputAction;
   ctrlEnterAction?: InputAction;
@@ -56,8 +83,10 @@ export interface FileConfig {
   permissionMode?: string;
 }
 
-const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mode' | 'effort' | 'inputAction' | 'interruptKey'> = {
+const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mode' | 'effort' | 'inputAction' | 'interruptKey' | 'keymap'> = {
   workspaceMode: 'boolean',
+  keymap: 'keymap',
+  turnDetails: 'boolean',
   interruptKey: 'interruptKey',
   enterAction: 'inputAction',
   ctrlEnterAction: 'inputAction',
@@ -120,6 +149,9 @@ export function setConfigValue(rawKey: string, rawValue: string): { key: string;
     case 'inputAction':
       value = parseInputAction(rawValue);
       break;
+    case 'keymap':
+      value = parseKeymap(rawValue);
+      break;
     case 'effort':
       value = parseEffort(rawValue);
       break;
@@ -135,10 +167,7 @@ export function setConfigValue(rawKey: string, rawValue: string): { key: string;
   }
   const cfg = loadFileConfig() as Record<string, unknown>;
   cfg[key] = value;
-  if (['enterAction', 'ctrlEnterAction', 'shiftEnterAction'].includes(key) &&
-      [cfg.enterAction ?? DEFAULT_ENTER_ACTIONS.enterAction, cfg.ctrlEnterAction ?? DEFAULT_ENTER_ACTIONS.ctrlEnterAction, cfg.shiftEnterAction ?? DEFAULT_ENTER_ACTIONS.shiftEnterAction].every(action => action === 'newline')) {
-    throw new Error('Enter 계열 키 중 적어도 하나에는 queue, interrupt, steer 중 하나의 전송 동작을 지정해야 합니다.');
-  }
+  if (['keymap', 'enterAction', 'ctrlEnterAction', 'shiftEnterAction'].includes(key)) resolveEnterActions(cfg as FileConfig);
   saveFileConfig(cfg as FileConfig);
   return { key, value };
 }
@@ -165,6 +194,8 @@ export function loadDotEnv(cwd: string): string | undefined {
 
 export interface ResolvedConfig {
   workspaceMode: boolean;
+  keymap: Keymap;
+  turnDetails: boolean;
   interruptKey?: InterruptKey;
   enterAction: InputAction;
   ctrlEnterAction: InputAction;
@@ -231,19 +262,16 @@ export function resolveConfig(flags: { supervised?: boolean; subagentTools?: boo
   else if (env.CVP_PERMISSION_MODE?.trim()) [permissionMode, permissionModeSource] = [parsePermissionMode(env.CVP_PERMISSION_MODE), 'env'];
   else if (file.permissionMode) [permissionMode, permissionModeSource] = [parsePermissionMode(file.permissionMode), 'config'];
 
-  const enterAction = parseInputAction(file.enterAction ?? DEFAULT_ENTER_ACTIONS.enterAction);
-  const ctrlEnterAction = parseInputAction(file.ctrlEnterAction ?? DEFAULT_ENTER_ACTIONS.ctrlEnterAction);
-  const shiftEnterAction = parseInputAction(file.shiftEnterAction ?? DEFAULT_ENTER_ACTIONS.shiftEnterAction);
-  if ([enterAction, ctrlEnterAction, shiftEnterAction].every(action => action === 'newline')) {
-    throw new Error('Enter 계열 키 중 적어도 하나에는 queue, interrupt, steer 중 하나의 전송 동작을 지정해야 합니다.');
-  }
-  for (const key of ['slashEnterSubmit', 'steerEnabled'] as const) {
+  const { enterAction, ctrlEnterAction, shiftEnterAction } = resolveEnterActions(file);
+  for (const key of ['slashEnterSubmit', 'steerEnabled', 'turnDetails'] as const) {
     if (file[key] !== undefined && typeof file[key] !== 'boolean') {
       throw new Error(`${key}에는 true 또는 false가 필요합니다.`);
     }
   }
   return {
     steerEnabled: file.steerEnabled ?? true,
+    keymap: parseKeymap(file.keymap ?? 'default'),
+    turnDetails: file.turnDetails ?? false,
     workspaceMode: file.workspaceMode === true,
     interruptKey: file.interruptKey === undefined ? undefined : parseInterruptKey(file.interruptKey),
     enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit: file.slashEnterSubmit ?? true,

@@ -14,6 +14,7 @@ import React, { useEffect, useReducer, useState, useMemo } from 'react';
 import { Box, Text, render, useInput, usePaste, type Key } from 'ink';
 
 const clean = (text: string) => stripVTControlCharacters(text).replace(/\r\n|\r/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+export const ACTION_LABELS: Record<InputAction, string> = { queue: '전송', newline: '줄바꿈', interrupt: '중단 후 전송', steer: 'Steer/전송' };
 const WORKSPACE_ACTIONS = [
   '대기 요청 보기·회수',
   '프롬프트 기록 검색',
@@ -433,6 +434,8 @@ export class InteractiveInput extends EventEmitter {
   shiftEnterAction: InputAction = DEFAULT_ENTER_ACTIONS.shiftEnterAction;
   slashEnterSubmit = true;
   steerEnabled = true;
+  /** Esc stops the running turn without sending anything. Off in the legacy keymap. */
+  escInterrupt = true;
   onConfigCommand?: (arg: string) => void;
 
   get effectiveCtrlEnterAction(): InputAction {
@@ -558,7 +561,8 @@ export class InteractiveInput extends EventEmitter {
         hasReceipt = true;
         this.displayTranscript.addRequest(id, clean(value), STEER_LABELS.pending);
       } else {
-        this.displayTranscript.updateRequest(id, STEER_LABELS[status]);
+        // An unconfirmed Steer may still be read later, so its row stays updatable.
+        this.displayTranscript.updateRequest(id, STEER_LABELS[status], status !== 'unconfirmed');
       }
       this.changed();
     });
@@ -655,6 +659,11 @@ export class InteractiveInput extends EventEmitter {
     if (this.interruptKey && key.ctrl && !key.shift && !key.meta && !key.super &&
         this.interruptKey === `ctrl+${input}`) {
       if (!this.question && key.eventType !== 'repeat') this.submit(true);
+      return;
+    }
+    if (key.escape) {
+      // Menus, the palette and queue editing consumed their own Esc above.
+      if (this.escInterrupt && !this.question && this.busy() && key.eventType !== 'repeat') this.onInterruptPrompt();
       return;
     }
     const enter = key.return || input === '\n' || (key.ctrl && input === 'j');
@@ -805,7 +814,7 @@ function Screen({ input }: { input: InteractiveInput }) {
   }).join('\n');
   if (!ready) return <Text>CVP UI 준비 중…</Text>;
   return <Box flexDirection="column" width={width} height={height - 1} overflow="hidden">
-    <Text bold color="cyan" wrap="truncate-end">CVP CLI{input.enhanced ? ' · 작업 모드' : ''} · {input.busy() ? '작업 중' : '입력 가능'} · 전송 대기 {input.queue.length}개{input.busy() && input.steerEnabled && (input.ctrlEnterAction === 'steer' ? ' · Ctrl+Enter 지시 추가' : ' · Alt+S 지시 추가')}</Text>
+    <Text bold color="cyan" wrap="truncate-end">CVP CLI{input.enhanced ? ' · 작업 모드' : ''} · {input.busy() ? '작업 중' : '입력 가능'} · 전송 대기 {input.queue.length}개{input.busy() && input.escInterrupt && ' · Esc 중단'}{input.busy() && input.steerEnabled && (input.ctrlEnterAction === 'steer' ? ' · Ctrl+Enter 지시 추가' : ' · Alt+S 지시 추가')}</Text>
     {!input.panelVisible && <Text dimColor wrap="truncate-end">{input.summaryStatus().map(clean).join(' · ')}</Text>}
     {input.workspace && !input.question
       ? <WorkspaceOverlayView input={input} maxRows={Math.max(2, Math.min(8, height - 8))}/>
@@ -849,7 +858,7 @@ function Screen({ input }: { input: InteractiveInput }) {
       </Box>
       {input.panelVisible && <Box width={side ? panelWidth : width} height={panelRows} borderStyle="round" borderColor={input.statusFocused ? "cyan" : "gray"} flexDirection="column" flexShrink={0} overflow="hidden"><Text bold>상태 · Tab/PgUp/PgDn 이동</Text><Text wrap="wrap">{wrapAnsi(input.status().map(clean).join('\n'), side ? panelWidth - 2 : Math.max(1, width - 2), { hard: true }).split('\n').slice(input.statusScroll).join('\n')}</Text></Box>}
     </Box>}
-    <Text dimColor wrap="truncate-end">{input.modelSuggestion ? `Tab 자동완성 · ${input.modelSuggestion}` : <>{input.enhanced ? 'Alt+M 작업 메뉴 · Alt+P 모델 · Ctrl+R 기록 · ' : '/ui 작업 모드 · '}Enter {input.enterAction} · Ctrl+Enter {input.effectiveCtrlEnterAction === 'steer' ? 'Steer/전송' : input.effectiveCtrlEnterAction} · Shift+Enter {input.shiftEnterAction}{input.interruptKey ? ` · ${input.interruptKey} interrupt` : ''} · 휠/PgUp/PgDn 기록 · Shift+드래그 선택</>}</Text>
+    <Text dimColor wrap="truncate-end">{input.modelSuggestion ? `Tab 자동완성 · ${input.modelSuggestion}` : <>{input.enhanced ? 'Alt+M 작업 메뉴 · Alt+P 모델 · Ctrl+R 기록 · ' : '/ui 작업 모드 · '}Enter {ACTION_LABELS[input.enterAction]} · Shift+Enter {ACTION_LABELS[input.shiftEnterAction]} · Ctrl+Enter {ACTION_LABELS[input.effectiveCtrlEnterAction]}{input.interruptKey ? ` · ${input.interruptKey} 중단 후 전송` : ''} · 휠/PgUp/PgDn 기록 · Shift+드래그 선택</>}</Text>
   </Box>;
 }
 

@@ -40,10 +40,13 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
   }
 }
 
-export type SteerReceiptStatus = 'pending' | 'same-turn' | 'follow-up' | 'unconfirmed';
+/** unconfirmed: 처리 여부를 확인하지 못함(늦게 반영될 수 있음). failed: 세션이 끝나 반영되지 않음. */
+export type SteerReceiptStatus = 'pending' | 'same-turn' | 'follow-up' | 'unconfirmed' | 'failed';
 export type SteerReceipt = (id: string, status: SteerReceiptStatus) => void;
 
 export interface AgentSessionOptions {
+  /** 턴 종료 뒤 Steer 처리 확인을 기다리는 시간(ms). 기본 15초. */
+  steerConfirmMs?: number;
   apiKey: string;
   model: string;
   effort?: Options['effort'];
@@ -129,6 +132,8 @@ export class AgentSession {
   private turnError: string | undefined;
   private canSteer = false;
   private steerReceiptTimer?: ReturnType<typeof setTimeout>;
+  /** 턴이 끝날 때까지 확인되지 않은 Steer. 뒤늦게 결과가 오면 '읽음'으로 바꾼다. */
+  private lateSteers = new Map<string, SteerReceipt | undefined>();
   private loop: Promise<void> | undefined;
   private spinner: Spinner;
   private md: MarkdownStream;
@@ -229,8 +234,12 @@ export class AgentSession {
     this.interrupted = false;
     if (this.steerReceiptTimer) clearTimeout(this.steerReceiptTimer);
     this.steerReceiptTimer = undefined;
-    for (const [id, receipt] of this.steerIds) receipt?.(id, 'unconfirmed');
+    for (const [id, receipt] of this.steerIds) {
+      if (!this.dead) this.lateSteers.set(id, receipt);
+      receipt?.(id, this.dead ? 'failed' : 'unconfirmed');
+    }
     this.steerIds.clear();
+    while (this.lateSteers.size > 32) this.lateSteers.delete(this.lateSteers.keys().next().value!);
     const p = this.pending;
     this.pending = undefined;
     p?.resolve(o);
@@ -302,7 +311,7 @@ export class AgentSession {
   }
 
   async interrupt(): Promise<void> {
-    if (!this.q || !this.busy) return;
+    if (!this.q || !this.busy || this.interrupted) return;
     this.spinner.stop();
     this.md.flush();
     this.out(ui.warn('\n⏹ 실행 중단 요청됨…\n'));
@@ -514,6 +523,11 @@ export class AgentSession {
     const startupFailure=msg.subtype!=='success'&&!!msg.startup_failure_reason;
     const forOriginal = !!this.pending && ids.includes(this.pending.id);
     const forSteer = ids.some(id => this.steerIds.has(id));
+    for (const id of ids) {
+      if (!this.lateSteers.has(id)) continue;
+      this.lateSteers.get(id)?.(id, 'follow-up');
+      this.lateSteers.delete(id);
+    }
     const forPending = !!this.pending && (forOriginal || forSteer || startupFailure);
     if (forPending) this.canSteer = false;
     if (!this.pending || forPending) await this.agentTools?.stopForeground();
@@ -562,13 +576,12 @@ export class AgentSession {
     }
     if (this.rootResultReceived && this.steerIds.size && (msg.queued_turn_count ?? 0) === 0) {
       // Allow input already in transit to enter the runtime before treating it as unconfirmed.
-      // Stop this SDK stream on ambiguity rather than replaying a prompt that may be executing.
+      // The session stays open: the prompt is never replayed, and a late result still settles its receipt.
       if (this.steerReceiptTimer) clearTimeout(this.steerReceiptTimer);
       this.steerReceiptTimer = setTimeout(() => {
-        this.dead = 'Steer 처리 결과를 확인하지 못해 세션 연결을 종료했습니다.';
-        try { this.q?.close(); } catch { /* session already closed */ }
-        this.finishTurn({ ...outcome, error: this.dead });
-      }, 15_000);
+        this.out(ui.warn('\n⚠ Steer 처리 여부를 확인하지 못했어요. 세션은 유지돼요. 반영되지 않았다면 다시 보내 주세요.\n'));
+        this.finishTurn(outcome);
+      }, this.o.steerConfirmMs ?? 15_000);
     }
   }
 }
