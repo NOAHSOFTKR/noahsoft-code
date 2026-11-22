@@ -66,11 +66,20 @@ export interface AgentSessionOptions {
   out?: (s: string) => void;
   /** 결과 출력 없이 조용히(-p --json) */
   quiet?: boolean;
+  reviewOnly?: boolean;
   onBackgroundUpdate?: () => void;
   onModeChange?: (mode: CvpPermissionMode) => void;
 }
 
+export interface CommandEvidence {
+  command: string;
+  status: 'success' | 'failure' | 'unknown';
+  exitCode?: number;
+  output?: string;
+}
+
 export interface TurnOutcome {
+  commandEvidence?: readonly CommandEvidence[];
   result?: SDKResultMessage;
   turnCostUsd: number;
   error?: string;
@@ -163,9 +172,23 @@ export class AgentSession {
     if(o.resume)this.todos.bind(o.resume);
   }
 
+  private readonly commands = new Map<string, CommandEvidence>();
+  private readonly backgroundCommands = new Set<string>();
+
   private buildOptions(): Options {
     const { o } = this;
     const remaining = Math.max(0, o.tracker.limitUsd - o.tracker.sessionCost);
+    if (o.reviewOnly) {
+      return {
+        model: o.model, effort: o.effort, cwd: o.cwd,
+        env: { ...buildAgentEnv(o.apiKey), ENABLE_TOOL_SEARCH: 'false' },
+        tools: [], strictMcpConfig: true, mcpServers: {}, settingSources: [], persistSession: false,
+        canUseTool: async () => ({ behavior: 'deny', message: 'Patch review has no tools.' }),
+        systemPrompt: 'Review only the supplied patch. Respond in the language used by the user interface.',
+        maxBudgetUsd: remaining > 0 ? remaining : 0.000001,
+        includePartialMessages: true,
+      };
+    }
     this.agentTools ??= new AgentTools({ apiKey: o.apiKey, cwd: o.cwd, guard: o.guard, model: () => this.activeModel, effort: o.effort, tracker: o.tracker,
       permState: o.permState, queue: this.permissionQueue, ask: o.ask, sandbox: o.sandbox,
       beforePrompt: () => { this.spinner.stop(); this.md.flush(); }, write: this.out,
@@ -247,7 +270,9 @@ export class AgentSession {
     while (this.lateSteers.size > 32) this.lateSteers.delete(this.lateSteers.keys().next().value!);
     const p = this.pending;
     this.pending = undefined;
-    p?.resolve(o);
+    p?.resolve({ ...o, commandEvidence: [...this.commands.values()] });
+    this.commands.clear();
+    this.backgroundCommands.clear();
   }
 
   /** 프롬프트 전송 후 턴이 끝날 때까지 대기 */
@@ -259,7 +284,7 @@ export class AgentSession {
     this.turnStartCost = this.o.tracker.sessionCost;
     this.turnStartedAt = Date.now();
     this.busy = true;
-    this.canSteer = !text.trimStart().startsWith('/');
+    this.canSteer = !this.o.reviewOnly && !text.trimStart().startsWith('/');
     this.lastText = '';
     const id=randomUUID();
     const done = new Promise<TurnOutcome>((resolve) => (this.pending = { id, resolve }));
@@ -274,6 +299,7 @@ export class AgentSession {
   }
 
   private withPermissionReminder(text: string): string {
+    if (this.o.reviewOnly) return text;
     // plan 모드에서는 모델이 실행 대신 계획을 세우도록 짧은 안내를 덧붙인다
     return this.o.permState.mode === 'plan' && !/^\/compact(?:\s|$)/.test(text)
         ? `${text}
@@ -371,6 +397,16 @@ export class AgentSession {
         for (const block of msg.message.content) {
           if (block.type === 'tool_use') {
             this.toolNames.set(block.id, block.name);
+            if (this.pending && (block.name === 'Bash' || block.name === 'PowerShell') && this.commands.size < 50) {
+              const input = block.input as Record<string, unknown>;
+              if (typeof input.command === 'string') {
+                this.commands.set(block.id, {
+                  command: redactSecrets(input.command, this.o.apiKey).slice(0, 4000),
+                  status: 'unknown',
+                });
+                if (input.run_in_background === true) this.backgroundCommands.add(block.id);
+              }
+            }
             this.spinner.stop();
             this.md.flush();
             this.out(`${ui.tool('●')} ${chalk.bold(block.name)}${chalk.dim(`(${toolSummary(block.name, block.input as Record<string, unknown>)})`)}\n`);
@@ -392,6 +428,19 @@ export class AgentSession {
         for (const block of content as unknown as Array<Record<string, any>>) {
           if (block.type !== 'tool_result') continue;
           const text = resultText(block.content).trim();
+          const command = this.commands.get(block.tool_use_id);
+          if (command) {
+            const metadata = content.length === 1 ? msg.tool_use_result as { exitCode?: unknown; backgroundTaskId?: unknown } | undefined : undefined;
+            const background = this.backgroundCommands.has(block.tool_use_id) || Boolean(metadata?.backgroundTaskId);
+            if (!background) {
+              command.status = block.is_error === true ? 'failure' : block.is_error === false ? 'success' : 'unknown';
+              if (typeof metadata?.exitCode === 'number' && Number.isInteger(metadata.exitCode)) {
+                command.exitCode = metadata.exitCode;
+                if (command.status !== 'failure') command.status = metadata.exitCode === 0 ? 'success' : 'failure';
+              }
+            }
+            command.output = redactSecrets(text, this.o.apiKey).slice(0, 8000);
+          }
           const first = text.split('\n')[0] ?? '';
           const lines = text ? text.split('\n').length : 0;
           const label = block.is_error ? ui.err(`  ⎿ 실패: ${first.slice(0, 160)}`) : ui.dim(`  ⎿ 완료${lines ? ` (${lines}줄)` : ''}`);
@@ -429,7 +478,7 @@ export class AgentSession {
       this.sdkVersion = msg.claude_code_version;
       this.tools = msg.tools ?? [];
       this.o.tracker.bindSession(msg.session_id);
-      this.todos.bind(msg.session_id);
+      if (!this.o.reviewOnly) this.todos.bind(msg.session_id);
       if (msg.apiKeySource !== 'ANTHROPIC_API_KEY') {
         // Console API 키 이외의 인증(구독 OAuth 등)이 쓰이는 것을 막는다
         this.dead = `인증 출처가 ANTHROPIC_API_KEY 가 아닙니다(apiKeySource=${msg.apiKeySource}). 안전을 위해 중단합니다.`;

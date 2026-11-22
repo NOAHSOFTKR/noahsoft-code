@@ -854,7 +854,7 @@ function Screen({ input }: { input: InteractiveInput }) {
         <Box flexGrow={1} flexShrink={1} minHeight={1} overflow="hidden"><Text wrap="wrap">{visible}</Text></Box>
         {showQueue && <Box flexDirection="column" flexShrink={0}>
           <Text color="yellow" wrap="truncate-end">
-            대기 {input.queue.length}개 · {input.queueSelection ? (input.busy() && input.steerEnabled ? 'Alt+S 현재 작업에 전달 · ↑↓ 선택 · Enter 회수 · Esc 닫기' : '↑↓ 선택 · Enter 회수 · Esc 닫기') : 'Alt+Q 목록 선택 · 빈 입력창 ↑ 마지막 요청 회수'}
+            대기 {input.queue.length}개 · {input.queueSelection ? (input.busy() && input.steerEnabled ? 'Alt+S 현재 작업에 전달 · ↑↓ 선택 · Enter 회수 · Esc 닫기' : '↑↓ 선택 · Enter 회수 · Esc 닫기') : (input.busy() && input.steerEnabled ? 'Alt+Q 선택 → Alt+S 현재 작업에 전달' : 'Alt+Q 목록 선택 · 빈 입력창 ↑ 마지막 요청 회수')}
           </Text>
           {input.queue.slice(queueStart, queueStart + queueRows).map((request, index) => {
             const position = queueStart + index;
