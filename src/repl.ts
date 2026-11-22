@@ -1,3 +1,5 @@
+import { stripVTControlCharacters } from 'node:util';
+import { captureTurnFiles, compareTurnFiles, worktreeDiff } from './worktree-diff.js';
 import { PromptHistory } from './prompt-history.js';
 import { parseModelInput } from './model-input.js';
 import readline from 'node:readline';
@@ -31,6 +33,7 @@ ${chalk.bold('내부 명령어')}
   /mode [모드]       권한 모드 조회 / 변경 (default | acceptEdits | plan | bypass | fullbypass)
   /models            조회 가능한 모델 목록(GET /v1/models)
   /config, /setting  입력 설정 보기 및 즉시 변경
+  /diff [turn [번호]]  현재 Git 변경 또는 특정 턴의 패치 보기
   /status            상태 패널 표시·숨기기 (파이프에서는 상태 출력)
   /usage             토큰 사용량 및 예상 비용
   /budget [USD]      세션 예산 조회 / 이 세션의 한도 변경
@@ -174,6 +177,8 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     write(ui.dim(`권한 모드: ${chalk.bold(permState.mode)} — ${MODE_INFO[permState.mode].desc}\n`));
   let model = ctx.model;
   let session!: AgentSession;
+  let turnNumber = 0;
+  const turnDiffs = new Map<number, Awaited<ReturnType<typeof compareTurnFiles>>>();
   let tracker!: CostTracker;
   let orgId: string | undefined;
 
@@ -342,6 +347,23 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       write(JSON.stringify(results, null, 2) + '\n');
     },
     async stop(id) {if(!id.trim())throw new Error('사용법: /stop <id>');write(JSON.stringify(await session.stopTask(id.trim()),null,2)+'\n');},
+    async diff(arg) {
+      if (!arg) {
+        write(stripVTControlCharacters((await worktreeDiff(cfg.cwd)).trimEnd()) + '\n');
+        return;
+      }
+      const match = /^turn(?: (\d+))?$/i.exec(arg);
+      if (!match) throw new Error('사용법: /diff [turn [번호]]');
+      const number = match[1] ? Number(match[1]) : turnNumber;
+      const diff = turnDiffs.get(number);
+      if (!diff) {
+        write('해당 턴의 비교 기록이 없어요. 현재 작업 폴더는 /diff로 확인할 수 있어요.\n');
+        return;
+      }
+      write(`턴 ${number} 변경 · 파일 ${diff.paths.length}개 · 테스트 결과 미확인\n`);
+      write(stripVTControlCharacters(diff.patch.trimEnd()) + '\n');
+      if (diff.limited) write('일부 변경은 패치 크기 또는 형식 제한으로 생략됐어요.\n');
+    },
     async help() {
       write(HELP + `현재 입력 설정: Enter=${cfg.enterAction}, Ctrl+Enter=${cfg.ctrlEnterAction}, Shift+Enter=${cfg.shiftEnterAction}, slashEnterSubmit=${cfg.slashEnterSubmit}\n`);
     },
@@ -565,9 +587,14 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
         }
         continue;
       }
+      let before: Awaited<ReturnType<typeof captureTurnFiles>>;
+      let currentTurn: number | undefined;
       try {
         await interruptPending;
         if (interactive?.closed) break;
+        before = await captureTurnFiles(cfg.cwd).catch(() => undefined);
+        if (interactive?.closed) break;
+        currentTurn = ++turnNumber;
         const outcome = await session.send(trimmed);
         if (outcome.error) write(ui.err(`\n✖ ${outcome.error}\n`));
         const r = outcome.result;
@@ -590,6 +617,24 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       } catch (err) {
         if (err instanceof BudgetExceededError) write(ui.err(`✖ ${err.message}\n`) + ui.dim(budgetHelp + '\n'));
         else write(ui.err(`✖ ${err instanceof Error ? err.message : String(err)}\n`));
+      } finally {
+        if (currentTurn !== undefined && !interactive?.closed) {
+          const after = before ? await captureTurnFiles(cfg.cwd).catch(() => undefined) : undefined;
+          const diff = before && after
+            ? await compareTurnFiles(before, after).catch(() => undefined)
+            : undefined;
+          if (diff) {
+            turnDiffs.set(currentTurn, diff);
+            if (turnDiffs.size > 5) turnDiffs.delete(turnDiffs.keys().next().value!);
+            const preview = diff.paths.slice(0, 5).map(path => JSON.stringify(path)).join(', ');
+            write(ui.dim(
+              `변경 파일 ${diff.paths.length}개 · 테스트 결과 미확인 · /diff turn ${currentTurn}\n` +
+              (preview ? `  ${preview}${diff.paths.length > 5 ? ' 외 ' + (diff.paths.length - 5) + '개' : ''}\n` : ''),
+            ));
+          } else {
+            write(ui.dim('이번 턴 파일 비교 불가 · 테스트 결과 미확인\n'));
+          }
+        }
       }
     }
   } finally {

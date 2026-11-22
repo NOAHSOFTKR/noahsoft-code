@@ -250,23 +250,31 @@ export class InteractiveInput extends EventEmitter {
 
     const selection = this.queueSelection;
     if (!selection) return false;
+    const steer = alt && input === 's' && key.eventType !== 'repeat';
+    const unmodified = !(key.ctrl || key.shift || key.meta || key.super || key.hyper);
     if (key.escape) {
       this.queueSelection = undefined;
       this.changed();
-    } else if (!(key.ctrl || key.shift || key.meta || key.super || key.hyper)) {
-      if (key.upArrow || key.downArrow || (key.return && key.eventType !== 'repeat')) {
-        if (selection.revision !== this.queueRevision) {
-          this.queueSelection = this.pendingQueue.length
-            ? { index: Math.min(selection.index, this.pendingQueue.length - 1), revision: this.queueRevision }
-            : undefined;
-          this.write('대기열이 바뀌었어요. 표시된 요청을 다시 선택해 주세요.\n');
-        } else if (key.return) {
-          this.suppressRecallRepeat = true;
-          this.beginQueueEdit(selection.index);
-        } else {
-          selection.index = Math.max(0, Math.min(this.pendingQueue.length - 1, selection.index + (key.upArrow ? -1 : 1)));
+    } else if (steer || (unmodified && (key.upArrow || key.downArrow || (key.return && key.eventType !== 'repeat')))) {
+      if (selection.revision !== this.queueRevision) {
+        this.queueSelection = this.pendingQueue.length
+          ? { index: Math.min(selection.index, this.pendingQueue.length - 1), revision: this.queueRevision }
+          : undefined;
+        this.write('대기열이 바뀌었어요. 표시된 요청을 다시 선택해 주세요.\n');
+      } else if (steer) {
+        const entry = this.pendingQueue[selection.index];
+        if (entry && this.sendSteer(entry.text, entry.id)) {
+          this.pendingQueue.splice(selection.index, 1);
+          this.queueRevision++;
+          this.queueSelection = undefined;
           this.changed();
         }
+      } else if (key.return) {
+        this.suppressRecallRepeat = true;
+        this.beginQueueEdit(selection.index);
+      } else {
+        selection.index = Math.max(0, Math.min(this.pendingQueue.length - 1, selection.index + (key.upArrow ? -1 : 1)));
+        this.changed();
       }
     }
     return true;
@@ -295,7 +303,7 @@ export class InteractiveInput extends EventEmitter {
   }
 
   openWorkspace(view: WorkspaceView = 'menu') {
-    if (!this.enhanced || this.question || this.closed || this.queueEdit) return;
+    if ((!this.enhanced && view !== 'models') || this.question || this.closed || this.queueEdit) return;
     const overlay: WorkspaceOverlay = { view, index: 0, query: '', loading: view === 'models' };
     if (view === 'queue') overlay.queue = { revision: this.queueRevision, entries: [...this.queue] };
     this.workspace = overlay;
@@ -336,7 +344,7 @@ export class InteractiveInput extends EventEmitter {
     const modified = key.ctrl || key.shift || key.meta || key.super || key.hyper;
     if (modified) return;
     if (key.escape) {
-      if (overlay.view === 'menu') { this.workspace = undefined; this.changed(); }
+      if (!this.enhanced || overlay.view === 'menu') { this.workspace = undefined; this.changed(); }
       else this.openWorkspace();
       return;
     }
@@ -538,7 +546,7 @@ export class InteractiveInput extends EventEmitter {
     const config = /^\/(?:config|setting)(?:\s+([\s\S]*))?$/i.exec(value.trim());
     if (config && this.onConfigCommand) { this.onConfigCommand(config[1] ?? ''); return; }
     if (value.trim().toLowerCase() === '/ui') { this.toggleWorkspaceMode(); return; }
-    if (this.enhanced && value.trim().toLowerCase() === '/model') { this.openWorkspace('models'); return; }
+    if (value.trim().toLowerCase() === '/model') { this.openWorkspace('models'); return; }
     if (value.trim().toLowerCase() === '/status') { this.toggleStatusPanel(); return; }
     this.rememberPrompt(value);
     this.dispatch(value, interrupt);
@@ -554,36 +562,50 @@ export class InteractiveInput extends EventEmitter {
   }
 
   private submitSteer() {
-    const value = this.draft.trim();
-    if (this.closed || !value) return;
+    if (!this.sendSteer(this.draft)) return;
+    this.rememberPrompt(this.draft);
+    this.cancelDraft(false, false);
+    this.changed();
+  }
+
+  private sendSteer(text: string, queuedId?: string): boolean {
+    const value = text.trim();
+    if (this.closed || !value) return false;
     if (!this.steerEnabled) {
-      this.write('Steer가 꺼져 있어요. 초안을 유지했어요.\n');
-      return;
+      this.write(queuedId ? 'Steer가 꺼져 있어요. 대기 요청을 유지했어요.\n' : 'Steer가 꺼져 있어요. 초안을 유지했어요.\n');
+      return false;
+    }
+    if (queuedId && !this.busy()) {
+      this.write('실행 중인 작업이 없어 대기 요청을 유지했어요.\n');
+      return false;
     }
     if (value.startsWith('/')) {
       this.write('Steer에는 일반 프롬프트를 입력해 주세요.\n');
-      return;
+      return false;
     }
     let hasReceipt = false;
     const accepted = this.onSteer(value, (id, status) => {
+      const rowId = queuedId ?? id;
       if (status === 'pending') {
         hasReceipt = true;
-        this.displayTranscript.addRequest(id, clean(value), STEER_LABELS.pending);
+        if (queuedId) this.displayTranscript.updateRequest(rowId, STEER_LABELS.pending, false);
+        else this.displayTranscript.addRequest(rowId, clean(value), STEER_LABELS.pending);
       } else {
         // An unconfirmed Steer may still be read later, so its row stays updatable.
-        this.displayTranscript.updateRequest(id, STEER_LABELS[status], status !== 'unconfirmed');
+        this.displayTranscript.updateRequest(rowId, STEER_LABELS[status], status !== 'unconfirmed');
       }
       this.changed();
     });
     if (accepted !== true) {
       const reason = typeof accepted === 'string' ? accepted : '현재 요청은 Steer를 받을 수 없어요.';
-      this.write(`Steer 전송 보류 · ${reason} 초안을 유지했어요.\n`);
-      return;
+      this.write(`Steer 전송 보류 · ${reason} ${queuedId ? '대기 요청' : '초안'}을 유지했어요.\n`);
+      return false;
     }
-    this.rememberPrompt(this.draft);
-    this.cancelDraft(false, false);
-    if (!hasReceipt) this.displayTranscript.append(`\n> [${STEER_LABELS.unconfirmed}] ${clean(value)}\n`);
-    this.changed();
+    if (!hasReceipt) {
+      if (queuedId) this.displayTranscript.updateRequest(queuedId, STEER_LABELS.unconfirmed);
+      else this.displayTranscript.append(`\n> [${STEER_LABELS.unconfirmed}] ${clean(value)}\n`);
+    }
+    return true;
   }
 
   private dispatch(value: string, interrupt: boolean) {
@@ -649,10 +671,10 @@ export class InteractiveInput extends EventEmitter {
         this.openWorkspace(input === 'p' ? 'models' : 'menu');
         return;
       }
-      if (this.workspace) {
-        this.handleWorkspaceKey(input, key);
-        return;
-      }
+    }
+    if (!this.question && this.workspace) {
+      this.handleWorkspaceKey(input, key);
+      return;
     }
     if (this.handleCommandPalette(input, key)) return;
     if (key.tab && key.shift && !this.question) { this.onCycle(); return; }
@@ -832,7 +854,7 @@ function Screen({ input }: { input: InteractiveInput }) {
         <Box flexGrow={1} flexShrink={1} minHeight={1} overflow="hidden"><Text wrap="wrap">{visible}</Text></Box>
         {showQueue && <Box flexDirection="column" flexShrink={0}>
           <Text color="yellow" wrap="truncate-end">
-            대기 {input.queue.length}개 · {input.queueSelection ? '↑↓ 선택 · Enter 회수 · Esc 닫기' : 'Alt+Q 목록 선택 · 빈 입력창 ↑ 마지막 요청 회수'}
+            대기 {input.queue.length}개 · {input.queueSelection ? (input.busy() && input.steerEnabled ? 'Alt+S 현재 작업에 전달 · ↑↓ 선택 · Enter 회수 · Esc 닫기' : '↑↓ 선택 · Enter 회수 · Esc 닫기') : 'Alt+Q 목록 선택 · 빈 입력창 ↑ 마지막 요청 회수'}
           </Text>
           {input.queue.slice(queueStart, queueStart + queueRows).map((request, index) => {
             const position = queueStart + index;

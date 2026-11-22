@@ -65,6 +65,7 @@ const commands: SlashCommand[] = [
     argument: { name: '설정 항목과 값', help: 'set <항목> <값> · 예: set steerEnabled false', kind: 'setting' },
   })),
   { name: 'help', description: '사용할 수 있는 명령과 입력 키 보기' },
+  { name: 'diff', description: '현재 Git 변경 또는 턴별 패치 보기', argument: { name: '비교 범위', help: '비우면 현재 Git 변경 · turn [번호]는 해당 턴의 파일별 패치', kind: 'text' } },
   { name: 'status', description: '상세 상태 패널 열기 또는 닫기' },
   { name: 'model', description: '현재 모델 확인 또는 변경', argument: { name: '모델 ID 또는 모델 필드', help: '모델 ID 또는 Provider: … Model-Group: … Model: … 형식 (선택 사항)', kind: 'model' } },
   { name: 'models', description: '조회 가능한 모델 목록 보기' },

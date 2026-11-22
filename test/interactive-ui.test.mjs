@@ -445,3 +445,76 @@ test('disabled Steer keeps Alt+S draft and uses Ctrl+Enter as ordinary queue sub
  assert.deepEqual(ui.queue, ['keep me', 'enter too']);
  ui.close();
 });
+
+test('bare model command opens the picker in both modes and explicit IDs still submit', async () => {
+ for (const enhanced of [false, true]) {
+  const ui = new InteractiveInput();
+  ui.enhanced = enhanced;
+  ui.currentModel = () => 'active-model';
+  ui.modelIds = ['other-model'];
+  ui.insert('/model'); ui.key('', enter);
+  assert.equal(ui.workspace?.view, 'models');
+  assert.deepEqual(ui.workspaceEntries(), ['active-model', 'other-model']);
+  ui.key('other', {});
+  assert.deepEqual(ui.workspaceEntries(), ['other-model']);
+  ui.key('', enter);
+  assert.equal(await ui.readLine('> '), '/model other-model');
+  ui.insert('/model explicitly-named'); ui.key('', enter);
+  assert.equal(ui.workspace, undefined);
+  assert.equal(await ui.readLine('> '), '/model explicitly-named');
+  if (!enhanced) {
+   ui.insert('/model'); ui.key('', enter); ui.key('', {escape:true});
+   assert.equal(ui.workspace, undefined);
+  }
+  ui.close();
+ }
+});
+
+test('Alt+S promotes one highlighted queue row and updates its existing receipt', () => {
+ const ui = new InteractiveInput();
+ ui.busy = () => true;
+ let finish;
+ ui.onSteer = (text, receipt) => {
+   assert.equal(text, 'middle');
+   receipt('sdk-promoted', 'pending');
+   finish = () => receipt('sdk-promoted', 'same-turn');
+   return true;
+ };
+ for (const item of ['first', 'middle', 'last']) { ui.insert(item); ui.submit(); }
+ ui.insert('keep draft');
+ ui.key('', {leftArrow:true});
+ const cursor = ui.cursor;
+ ui.key('q', {meta:true});
+ ui.key('', {upArrow:true});
+ ui.key('s', {meta:true});
+ assert.equal(ui.draft, 'keep draft');
+ assert.equal(ui.cursor, cursor);
+ assert.deepEqual(ui.queue, ['first', 'last']);
+ assert.match(ui.transcript, /\[현재 턴 반영 대기\] middle/);
+ finish();
+ assert.match(ui.transcript, /\[읽음 · 같은 턴\] middle/);
+ assert.equal(ui.transcript.match(/middle/g).length, 1);
+ ui.close();
+});
+
+test('stale or rejected queue Steer keeps every pending item and the draft', async () => {
+ const ui = new InteractiveInput();
+ ui.busy = () => true;
+ for (const item of ['first', 'middle', 'last']) { ui.insert(item); ui.submit(); }
+ ui.insert('keep draft');
+ let calls = 0;
+ ui.onSteer = () => { calls++; return '현재 턴 종료 중이에요.'; };
+ ui.key('q', {meta:true});
+ assert.equal(await ui.readLine('> '), 'first');
+ ui.key('s', {meta:true});
+ assert.equal(calls, 0);
+ ui.key('s', {meta:true});
+ assert.equal(calls, 1);
+ assert.deepEqual(ui.queue, ['middle', 'last']);
+ assert.equal(ui.draft, 'keep draft');
+ ui.steerEnabled = false;
+ ui.key('s', {meta:true});
+ assert.equal(calls, 1);
+ assert.deepEqual(ui.queue, ['middle', 'last']);
+ ui.close();
+});
