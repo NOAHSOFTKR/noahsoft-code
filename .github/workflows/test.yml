@@ -12,6 +12,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # SDK 샌드박스(Linux)는 bubblewrap과 socat이 필요하다. 없으면 샌드박스 셸 테스트가 실패한다.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y socat bubblewrap
       - run: npm ci
       - run: npm test
       - run: npm link && cvp --version && cvp --help
