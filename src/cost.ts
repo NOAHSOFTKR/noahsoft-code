@@ -31,6 +31,8 @@ export interface SessionLedger {
   updatedAt: string;
   usageIncomplete?: boolean;
   delegated?: { costUsd: number; byModel: Record<string, ModelTotals> };
+  /** 문맥 권한 해석(auto 모드) 호출 비용. delegated에도 포함되어 세션 예산에 반영된다. */
+  classifier?: { costUsd: number; calls: number; byModel: Record<string, ModelTotals> };
 }
 
 /** SDK 결과 메시지의 modelUsage 와 같은 모양(필요 필드만) */
@@ -257,6 +259,25 @@ export class CostTracker {
     }
     this.applyDelegated(1);
     if (this.ledger.sessionId) saveLedger(this.ledger);
+  }
+
+  /** 권한 해석 호출 비용을 별도로 기록하고 세션 비용·예산에 합산한다. */
+  addClassifier(costUsd: number, byModel: Record<string, ModelTotals>): void {
+    // SDK 가격표에 없는 모델은 사용자 단가로 보정한다(단가가 없으면 임의로 계산하지 않음).
+    for (const [model, totals] of Object.entries(byModel)) {
+      if (totals.costBasis !== 'unknown' && (totals.costUsd || !(totals.inputTokens || totals.outputTokens))) continue;
+      const est = estimateFromPricing(model, { inputTokens: totals.inputTokens, outputTokens: totals.outputTokens, cacheReadInputTokens: totals.cacheReadTokens, cacheCreationInputTokens: totals.cacheWriteTokens, costUSD: totals.costUsd }, this.pricing);
+      if (est !== undefined) { costUsd += est - totals.costUsd; totals.costUsd = est; }
+    }
+    const classifier = this.ledger.classifier ??= { costUsd: 0, calls: 0, byModel: {} };
+    classifier.costUsd += costUsd;
+    classifier.calls += 1;
+    for (const [model, totals] of Object.entries(byModel)) {
+      const target = classifier.byModel[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0 };
+      for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'costUsd'] as const) target[key] += totals[key];
+      target.costBasis = totals.costBasis;
+    }
+    this.addDelegated(costUsd, byModel);
   }
 
   private mergeByModel(current: Record<string, ModelTotals>): void {

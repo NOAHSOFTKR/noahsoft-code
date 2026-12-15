@@ -1,5 +1,6 @@
 import { delegationInput, SUBAGENT_TOOLS } from './subagents.js';
 import { analyzeShell, isSensitivePath, type ShellVerdict } from './shell-policy.js';
+import { ACTION_LABELS, type ContextualPermissions, type Decision } from './context-permissions.js';
 import { cvpHome } from './config.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -118,9 +119,10 @@ export type Asker = (question: string, signal?: AbortSignal) => Promise<string>;
  * - plan        : 읽기 전용. 파일 수정·명령 실행 거부(계획만 세움)
  * - bypass      : 작업 디렉터리 안 수정·명령 자동 승인. 위험 명령은 여전히 승인 요청(비대화형이면 거부)
  * - fullbypass  : 24시간 감독 확인 시 위험 명령·외부 파일 도구 접근까지 자동 승인
+ * - auto        : 사용자가 대화에서 허용한 범위의 작업만 자동 승인, 명시적 금지는 거부, 불분명하면 승인 요청
  * fullbypass 외 모드에서 작업 디렉터리 밖 파일 도구 접근은 거부된다.
  */
-export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'bypass', 'fullbypass'] as const;
+export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'bypass', 'fullbypass', 'auto'] as const;
 export type CvpPermissionMode = (typeof PERMISSION_MODES)[number];
 
 /** Shift+Tab 순환 대상(bypass 는 실수로 켜지지 않도록 제외) */
@@ -141,6 +143,9 @@ const MODE_ALIASES: Record<string, CvpPermissionMode> = {
   yolo: 'bypass',
   fullbypass: 'fullbypass',
   'full-bypass': 'fullbypass',
+  auto: 'auto',
+  contextual: 'auto',
+  context: 'auto',
 };
 
 export function parsePermissionMode(v: string): CvpPermissionMode {
@@ -155,6 +160,7 @@ export const MODE_INFO: Record<CvpPermissionMode, { label: string; desc: string 
   plan: { label: '계획(읽기 전용)', desc: '파일 수정·명령 실행 거부, 읽기와 계획만' },
   fullbypass: { label: '감독하 완전 자동승인', desc: '24시간 감독 확인: 위험 명령·외부 파일을 포함한 도구 승인 자동 수락' },
   bypass: { label: '전체 자동승인', desc: '작업 디렉터리 안 수정·명령 자동 승인(위험 명령은 승인 요청)' },
+  auto: { label: '문맥 자동승인', desc: '대화에서 허용한 범위만 자동 승인, 금지는 거부, 불분명하면 승인 요청' },
 };
 
 export interface PermissionState {
@@ -162,6 +168,8 @@ export interface PermissionState {
   supervised?: boolean;
   /** 세션 동안 승인된 Bash/PowerShell 명령(정확히 일치) */
   allowedCommands: Set<string>;
+  /** auto 모드의 문맥 권한 엔진. 서브에이전트는 부모의 엔진을 읽기만 한다(허용을 만들 수 없음). */
+  contextual?: ContextualPermissions;
 }
 
 export function newPermissionState(mode: CvpPermissionMode = 'default', supervised = false): PermissionState {
@@ -238,6 +246,12 @@ export function pathGuardHook(guard: PathGuard, state?: PermissionState): HookCa
       };
     }
     const mutating = SHELL_TOOLS.has(input.tool_name) || WRITE_TOOLS.has(input.tool_name);
+    if (!mutating && state?.mode === 'auto' && state.contextual) {
+      const prohibition = state.contextual.readProhibition(targets);
+      if (prohibition) {
+        return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `CVP CLI: 사용자가 금지한 범위입니다(${prohibition.id}: “${prohibition.evidence.slice(0, 80)}”). 다른 방법을 찾거나 사용자에게 확인하세요.` } };
+      }
+    }
     if (mutating && state?.mode === 'plan') {
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PLAN_DENY } };
     }
@@ -256,16 +270,34 @@ export function pathGuardHook(guard: PathGuard, state?: PermissionState): HookCa
   };
 }
 
-const MODE_RANK: Record<CvpPermissionMode, number> = { plan: 0, default: 1, acceptEdits: 2, bypass: 3, fullbypass: 4 };
+/**
+ * 각 모드가 자동 승인할 수 있는 범위의 부분 순서. auto와 acceptEdits는 서로 포함하지 않는다
+ * (acceptEdits는 모든 수정을, auto는 허용받은 범위의 수정·명령을 자동 승인).
+ */
+const BELOW: Record<CvpPermissionMode, readonly CvpPermissionMode[]> = {
+  plan: [],
+  default: ['plan'],
+  acceptEdits: ['plan', 'default'],
+  auto: ['plan', 'default'],
+  bypass: ['plan', 'default', 'acceptEdits', 'auto'],
+  fullbypass: ['plan', 'default', 'acceptEdits', 'auto', 'bypass'],
+};
+
+/** child 모드의 자동 승인 범위가 parent 모드 안에 있는지 */
+export function modeWithin(child: CvpPermissionMode, parent: CvpPermissionMode): boolean {
+  return child === parent || BELOW[parent].includes(child);
+}
 
 export function childPermissionState(parent: PermissionState, requested?: CvpPermissionMode): PermissionState {
-  if (requested && MODE_RANK[requested] > MODE_RANK[parent.mode]) {
+  if (requested && !modeWithin(requested, parent.mode)) {
     throw new Error(`부모 권한(${parent.mode})보다 높은 자식 권한(${requested})은 부여할 수 없습니다.`);
   }
   return {
-    get mode() { return requested && MODE_RANK[requested] < MODE_RANK[parent.mode] ? requested : parent.mode; },
+    get mode() { return requested && modeWithin(requested, parent.mode) ? requested : parent.mode; },
     set mode(_mode: CvpPermissionMode) { /* child cannot raise its assigned ceiling */ },
     get supervised() { return parent.supervised; },
+    // 자식은 부모의 문맥 권한을 그대로 따른다. 자식의 메시지는 해석 대상이 아니므로 새 허용을 만들 수 없다.
+    get contextual() { return parent.contextual; },
     allowedCommands: new Set<string>(),
   };
 }
@@ -292,6 +324,30 @@ export interface CanUseToolDeps {
   write?: (s: string) => void;
   /** 승인 프롬프트에서 모드가 바뀌었을 때 알림 */
   onModeChange?: (mode: CvpPermissionMode) => void;
+}
+
+/**
+ * 터미널 질문과 외부 승인 인터페이스(예: Remote Control)에 같은 요청을 동시에 내고 먼저 온 답을 쓴다.
+ * 외부 응답은 요청 ID에 묶여 한 번만 받으며, 다른 요청에 재사용되지 않는다.
+ */
+async function askWithExternal(engine: ContextualPermissions, decision: Decision, toolName: string, dangerous: boolean, question: string, ask: Asker, signal: AbortSignal): Promise<string> {
+  const local = new AbortController();
+  const onAbort = () => local.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    const external = engine.externalApproval({
+      requestId: decision.id, tool: toolName, summary: decision.record.summary, agentId: decision.record.agentId,
+      reason: decision.reason, actions: decision.record.actions.map(item => ({ kind: item.kind, detail: item.detail })), dangerous,
+    }, local.signal).then(answer => {
+      if (!answer) return new Promise<string>(() => undefined);
+      engine.recordAnswer(decision.id, answer.answer === 'allow' ? 'allowed' : 'denied', answer.by);
+      return answer.answer === 'allow' ? 'y' : 'n';
+    });
+    return await Promise.race([external, ask(question, local.signal)]);
+  } finally {
+    local.abort();
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /** SDK canUseTool 콜백: 파일 수정·명령 실행 전 사용자 승인 */
@@ -328,6 +384,26 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
 
     const mode = deps.state.mode;
     if ((isShell || isWrite) && mode === 'plan') return { behavior: 'deny', message: PLAN_DENY };
+    // auto: 문맥 권한 엔진의 판정. ALLOW·DENY는 바로 적용하고 ASK는 아래 기존 승인 절차를 따른다.
+    const engine = mode === 'auto' && (isShell || isWrite) ? deps.state.contextual : undefined;
+    let contextual: Decision | undefined;
+    if (engine) {
+      contextual = await engine.decide({
+        toolName, input, targets, sensitive, agentId: typeof opts.agentID === 'string' ? opts.agentID : undefined,
+        summary: isShell ? command : String(targets[0] ?? ''), shell: isShell ? shell : undefined,
+      });
+      if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
+      if (deps.state.mode === 'plan') return { behavior: 'deny', message: PLAN_DENY };
+      const still = deps.state.mode === 'auto';
+      if (still && contextual.decision === 'ALLOW') {
+        write(chalk.dim(`  ⎿ 자동 승인 [ALLOW] ${visible(contextual.reason)} · ${contextual.id}\n`));
+        return { behavior: 'allow', updatedInput: input };
+      }
+      if (contextual.decision === 'DENY') {
+        write(chalk.yellow(`  ⎿ 거부 [DENY] ${visible(contextual.reason)} · ${contextual.id}\n`));
+        return { behavior: 'deny', message: `CVP CLI: 사용자가 금지한 작업이라 거부했습니다(${contextual.reason}). 이 작업을 다시 시도하지 말고 다른 방법을 찾거나 사용자에게 확인하세요.` };
+      }
+    }
     if (isWrite && !sensitive && (mode === 'acceptEdits' || mode === 'bypass')) return { behavior: 'allow', updatedInput: input };
     if (isShell && shell.risk === 'safe' && mode === 'bypass') return { behavior: 'allow', updatedInput: input };
     if (isShell && !dangerous && deps.state.allowedCommands.has(command)) {
@@ -344,6 +420,7 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
           ? `위험 명령으로 분류되어 승인이 필요하지만, 비대화형 실행이라 승인을 받을 수 없어 거부했습니다. (${shell.reasons.join('; ')})`
           : sensitive ? '자격 증명 파일 접근이나 .git 내부 변경은 승인이 필요하지만, 비대화형 실행이라 승인을 받을 수 없어 거부했습니다.'
           : shell.risk === 'review' && mode === 'bypass' ? `안전을 정적으로 확인할 수 없는 명령이라 승인이 필요하지만, 비대화형 실행이라 거부했습니다. (${shell.reasons.join('; ')})`
+          : contextual ? `문맥 권한 판정이 ASK(${contextual.reason})라 승인이 필요하지만, 비대화형 실행이라 거부했습니다. 요청에 허용 범위를 명시하세요. (${contextual.id})`
           : '비대화형 실행에서는 파일 수정/명령 실행 승인을 받을 수 없어 거부했습니다. 대화형 모드(cvp)에서 실행하거나 --permission-mode 를 지정하세요.',
       };
     }
@@ -362,25 +439,35 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
         (shell.reasons.length ? (dangerous ? chalk.red : chalk.yellow)(`  확인 필요: ${shell.reasons.map(visible).join(' · ')}\n`) : '') +
         (sensitive ? chalk.yellow('  확인 필요: 자격 증명 파일이거나 .git 내부입니다. 자동 승인 모드에서도 매번 확인합니다.\n') : '') +
         (opts.decisionReason ? chalk.dim(`  사유: ${visible(opts.decisionReason)}\n`) : '') +
+        (contextual ? chalk.cyan(`  문맥 판정: ASK · ${visible(contextual.reason)} · ${contextual.record.actions.map(item => ACTION_LABELS[item.kind]).filter((v, i, a) => a.indexOf(v) === i).join(', ')} · ${contextual.id}\n`) : '') +
         (isShell ? chalk.dim('  ※ 셸 명령은 작업 디렉터리 격리가 적용되지 않습니다(샌드박스 비활성 시).\n') : ''),
     );
-    const always = dangerous || sensitive ? '' : isShell ? ' / a=이 명령 세션 동안 허용' : isWrite && deps.allowModeChange !== false && !fromSubagent ? ' / a=편집 자동승인 모드로 전환' : '';
+    const autoFile = !!contextual && isWrite && !dangerous && !sensitive;
+    const always = dangerous || sensitive ? '' : isShell ? ' / a=이 명령 세션 동안 허용' : autoFile ? ' / a=이 파일 세션 동안 허용' : isWrite && deps.allowModeChange !== false && !fromSubagent && mode !== 'auto' ? ' / a=편집 자동승인 모드로 전환' : '';
+    const question = chalk.bold(`  허용할까요? [y=허용 / n=거부${always}] `);
     for (;;) {
       if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
-      const ans = (await deps.ask(chalk.bold(`  허용할까요? [y=허용 / n=거부${always}] `), opts.signal)).trim().toLowerCase();
+      const ans = (contextual && engine?.hasApprovalListeners()
+        ? await askWithExternal(engine, contextual, toolName, dangerous, question, deps.ask, opts.signal)
+        : await deps.ask(question, opts.signal)).trim().toLowerCase();
       if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
       if (deps.guard.targetsOf(toolName, input).some(item => !deps.guard.allows(item) || isProtectedPath(item))) return { behavior: 'deny', message: '승인 대기 중 경로가 변경되어 거부했습니다.' };
       if ((isShell || isWrite || externalMcp) && deps.state.mode === 'plan') return { behavior: 'deny', message: PLAN_DENY };
-      if (ans === 'y' || ans === 'yes') return { behavior: 'allow', updatedInput: input };
+      if (ans === 'y' || ans === 'yes') { if (contextual) engine?.recordAnswer(contextual.id, 'allowed', 'terminal'); return { behavior: 'allow', updatedInput: input }; }
       if (ans === 'a' && always) {
+        if (contextual) engine?.recordAnswer(contextual.id, 'allowed', 'terminal');
         if (isShell) deps.state.allowedCommands.add(command);
-        else if (isWrite) {
+        else if (autoFile) {
+          const grant = engine?.grantFromPrompt(contextual!, 'terminal');
+          if (grant) write(chalk.dim(`  ⎿ 세션 허용 추가 ${grant.id}\n`));
+        } else if (isWrite) {
           deps.state.mode = 'acceptEdits';
           deps.onModeChange?.('acceptEdits');
         }
         return { behavior: 'allow', updatedInput: input };
       }
       if (ans === 'n' || ans === 'no' || ans === '') {
+        if (contextual) engine?.recordAnswer(contextual.id, 'denied', 'terminal');
         return { behavior: 'deny', message: '사용자가 이 작업을 거부했습니다. 다른 방법을 제안하거나 사용자에게 확인하세요.' };
       }
     }

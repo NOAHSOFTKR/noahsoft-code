@@ -16,6 +16,8 @@ import { LIVE_SETTINGS, loadFileConfig, resolveEnterActions, setConfigValue, typ
 import { apiClient, listModels, probeModel } from './models.js';
 import { CYCLE_MODES, MODE_INFO, newPermissionState, parsePermissionMode, PathGuard, PERMISSION_MODES, type CvpPermissionMode } from './permissions.js';
 import { ui } from './render.js';
+import { ContextualPermissions, formatContext, formatExplain, formatHistory } from './context-permissions.js';
+import { SdkPermissionInterpreter } from './permission-interpreter.js';
 
 export interface ReplContext {
   apiKey?: string;
@@ -34,7 +36,9 @@ ${chalk.bold('내부 명령어')}
   /help              명령어 안내 (작업 중 Alt+S: 현재 작업에 지시 추가)
   /ui                작업 모드 전환 (대기열·초안·기록·모델)
   /model [id]        현재 모델 조회 / 모델 변경(실제 API 호출로 권한 검증 후 적용)
-  /mode [모드]       권한 모드 조회 / 변경 (default | acceptEdits | plan | bypass | fullbypass)
+  /mode [모드]       권한 모드 조회 / 변경 (default | acceptEdits | plan | bypass | fullbypass | auto)
+  /permissions auto | context | history | explain <ID> | revoke <ID> | reset
+                     문맥 자동 권한 켜기·현재 허용/금지·판정 기록·근거·철회·초기화
   /models            조회 가능한 모델 목록(GET /v1/models)
   /config, /setting  입력 설정 보기 및 즉시 변경
   /diff [turn [번호]]  현재 Git 변경 또는 특정 턴의 패치 보기
@@ -178,7 +182,7 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
   const modeTag = () => {
     const m = permState.mode;
     if (m === 'default') return '';
-    const color = (m === 'bypass' || m === 'fullbypass') ? chalk.red : m === 'plan' ? chalk.cyan : chalk.yellow;
+    const color = (m === 'bypass' || m === 'fullbypass') ? chalk.red : m === 'plan' ? chalk.cyan : m === 'auto' ? chalk.magenta : chalk.yellow;
     return color(`[${MODE_INFO[m].label}] `);
   };
   const mainPrompt = () => modeTag() + chalk.bold.green('> ');
@@ -244,6 +248,16 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       ...(interactive ? { out: write } : {}),
       onModeChange: () => {announceMode();if(atMainPrompt){rl.setPrompt(mainPrompt());rl.prompt(true);}},
       onBackgroundUpdate: () => { if(atMainPrompt)rl.prompt(true); },
+    });
+    // 문맥 권한은 세션별로 저장·복원한다(새 세션은 빈 상태, 재개는 철회·만료를 유지한 채 복원).
+    const created = session;
+    permState.contextual = new ContextualPermissions({
+      cwd: cfg.cwd, sessionId: resume, secret: ctx.apiKey,
+      notice: (text) => created.notice(text),
+      interpreter: new SdkPermissionInterpreter({
+        apiKey: ctx.apiKey, federation: ctx.federation, cwd: cfg.cwd,
+        tracker: () => tracker, model: () => cfg.permissionClassifierModel ?? created.activeModel,
+      }),
     });
   };
   let resumeId = ctx.resume;
@@ -526,6 +540,7 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
           `  턴 수: ${l.turns}   입력 ${t.input} / 출력 ${t.output} / 캐시 읽기 ${t.cacheRead} / 캐시 쓰기 ${t.cacheWrite} 토큰`,
           `  예상 비용: ${fmtUsd(tracker.sessionCost)}  (한도 ${fmtUsd(cfg.maxSessionCostUsd)}, 남은 한도 ${fmtUsd(tracker.remainingUsd)})`,
           l.usageIncomplete ? ui.warn('  ※ 중단된 실행의 미집계 비용이 있어 남은 예산이 실제보다 크게 표시될 수 있습니다.') : '',
+          l.classifier ? `  권한 해석(auto): ${l.classifier.calls}회 · ${fmtUsd(l.classifier.costUsd)} (세션 비용·예산에 포함)` : '',
           rows ? chalk.bold('모델별') + '\n' + rows : '',
           reqs ? chalk.bold('최근 요청') + '\n' + reqs : '',
           ui.dim('  ※ 비용은 SDK 가격표 기반 추정치입니다. 실제 청구액·크레딧 잔액은 Console에서 확인하세요(잔액 조회 API 없음).'),
@@ -635,7 +650,59 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       announceMode();
     },
     async permissions(arg) {
-      return commands.mode(arg);
+      const [sub = '', ...rest] = arg.trim().split(/\s+/).filter(Boolean);
+      const engine = permState.contextual;
+      const id = rest[0] ?? '';
+      switch (sub.toLowerCase()) {
+        case '':
+          await commands.mode('');
+          write(ui.dim('  문맥 자동 권한: /permissions auto · 현재 허용·금지: /permissions context\n'));
+          return;
+        case 'auto':
+        case 'contextual':
+          if (permState.mode !== 'auto') {
+            write(ui.dim('  대화에서 허용한 범위만 자동 승인하고, 금지한 작업은 거부하며, 불분명하면 확인을 요청해요.\n' +
+              `  요청마다 권한 해석 모델(${cfg.permissionClassifierModel ?? session.activeModel})을 한 번 호출하며 비용은 세션 예산에 포함돼요.\n`));
+          }
+          return commands.mode('auto');
+        case 'context':
+          if (!engine) throw new Error('문맥 권한이 초기화되지 않았어요.');
+          await engine.settled();
+          write(formatContext(engine) + (permState.mode !== 'auto' ? `\n${ui.warn('현재 권한 모드가 auto가 아니라서 이 허용은 적용되지 않아요.')}` : '') + '\n');
+          return;
+        case 'history': {
+          if (!engine) throw new Error('문맥 권한이 초기화되지 않았어요.');
+          const limit = id ? Number(id) : 20;
+          if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Error('사용법: /permissions history [1~500]');
+          write(formatHistory(engine, limit) + '\n');
+          return;
+        }
+        case 'explain':
+          if (!engine) throw new Error('문맥 권한이 초기화되지 않았어요.');
+          if (!/^[grpm]-[0-9a-f]{8}$/.test(id)) throw new Error('사용법: /permissions explain <요청 ID r-… | 허용 g-… | 금지 p-… | 메시지 m-…>');
+          write(formatExplain(engine, id) + '\n');
+          return;
+        case 'revoke': {
+          if (!engine) throw new Error('문맥 권한이 초기화되지 않았어요.');
+          if (!/^[gp]-[0-9a-f]{8}$/.test(id)) throw new Error('사용법: /permissions revoke <허용 g-… | 금지 p-…>');
+          await engine.settled();
+          const item = engine.revoke(id);
+          write(item ? ui.ok(`✔ ${id.startsWith('g-') ? '허용' : '금지'} ${id}를 ${id.startsWith('g-') ? '철회' : '해제'}했어요. 이 결정은 세션을 재개해도 유지돼요.\n`) : ui.err(`활성 상태인 ${id}가 없어요. /permissions context로 확인하세요.\n`));
+          return;
+        }
+        case 'reset': {
+          if (!engine) throw new Error('문맥 권한이 초기화되지 않았어요.');
+          await engine.settled();
+          const count = engine.reset();
+          // 승인 화면에서 a로 세션 허용한 명령도 함께 철회한다(초기화 후 자동 승인 근거가 남지 않도록).
+          const commandCount = permState.allowedCommands.size;
+          permState.allowedCommands.clear();
+          write(ui.ok(`✔ 문맥 권한을 초기화했어요. 허용·금지 ${count}개와 세션 허용 명령 ${commandCount}개를 철회·해제했어요. 판정 기록은 남아 있어요.\n`));
+          return;
+        }
+        default:
+          return commands.mode(arg);
+      }
     },
     async model(arg) {
       const id = parseModelInput(arg);

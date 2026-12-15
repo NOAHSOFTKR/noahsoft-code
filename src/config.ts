@@ -102,8 +102,10 @@ export interface FileConfig {
   /** SDK 기본 가격표에 없는 모델의 단가(USD / 1M tokens). 비용 추정에만 사용된다. */
   pricing?: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }>;
   expectedOrgId?: string;
-  /** 기본 권한 모드: default | acceptEdits | plan | bypass | fullbypass */
+  /** 기본 권한 모드: default | acceptEdits | plan | bypass | fullbypass | auto */
   permissionMode?: string;
+  /** auto 모드의 문맥 권한 해석 모델. 비우면 현재 세션 모델 */
+  permissionClassifierModel?: string;
 }
 
 const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mode' | 'effort' | 'inputAction' | 'interruptKey' | 'keymap'> = {
@@ -128,6 +130,7 @@ const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mo
   expectedOrgId: 'string',
   authMode: 'string',
   permissionMode: 'mode',
+  permissionClassifierModel: 'string',
 };
 /** `cvp config set` 에서 쓰는 별칭 */
 const KEY_ALIASES: Record<string, string> = {
@@ -136,6 +139,8 @@ const KEY_ALIASES: Record<string, string> = {
   'additional-directories': 'additionalDirectories',
   'expected-org-id': 'expectedOrgId',
   'permission-mode': 'permissionMode',
+  'permission-classifier-model': 'permissionClassifierModel',
+  classifierModel: 'permissionClassifierModel',
   mode: 'permissionMode',
 };
 
@@ -260,6 +265,8 @@ export interface ResolvedConfig {
   permissionMode: CvpPermissionMode;
   supervised: boolean;
   permissionModeSource: 'flag' | 'profile' | 'env' | 'config' | 'default';
+  /** auto 모드 권한 해석 모델(CVP_PERMISSION_CLASSIFIER_MODEL > config). 없으면 세션 모델 */
+  permissionClassifierModel?: string;
   cwd: string;
 }
 
@@ -338,6 +345,7 @@ export function resolveConfig(flags: { supervised?: boolean; subagentTools?: boo
       : file.effort !== undefined ? parseEffort(file.effort) : undefined,
     permissionMode,
     permissionModeSource,
+    permissionClassifierModel: env.CVP_PERMISSION_CLASSIFIER_MODEL?.trim() || (typeof file.permissionClassifierModel === 'string' ? file.permissionClassifierModel.trim() || undefined : undefined),
     supervised: flags.supervised === true,
     maxSessionCostUsd: budget,
     budgetSource,
