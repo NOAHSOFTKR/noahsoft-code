@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-remote-home-'));
@@ -25,7 +25,7 @@ const { SecureChannel } = await import('../dist/remote/shared/channel.js');
 const { AuditLog } = await import('../dist/remote/audit.js');
 const { makeCanUseTool } = await import('../dist/permissions.js');
 const { resolveConfig } = await import('../dist/config.js');
-const { RelaySessions, NsAccountLinkEndpoints, nsAccountExchange, createRelayAuth } = await import('../dist/remote/ns-link.js');
+const { RelaySessions, NsAccountLinkEndpoints, nsAccountExchange, createRelayAuth, nsAccountLinkConfig } = await import('../dist/remote/ns-link.js');
 const { loginWithRelay, logoutFromRelay, RelaySessionTokenSource, accountSessionFile } = await import('../dist/remote/host/account-session.js');
 const { AccountReauthRequired } = await import('../dist/remote/account.js');
 const http = await import('node:http');
@@ -655,29 +655,40 @@ test('기기: 계정 토큰 거부 시 refreshToken으로 한 번 갱신 후 재
 
 const SERVICE_KEY = 'nsk_test_service_key_0123456789';
 
-/** Stand-in for NS Account: authorize (auto-consent as `user`) and the server-side code exchange. */
+/**
+ * Stand-in for NS Account: authorize (auto-consent as `user`) and the server-side code exchange, with
+ * optional confidential PKCE. Unlike the real server it does not classify PKCE on a loopback callback
+ * as a public client (the relay refuses that combination in nsAccountLinkConfig).
+ */
 async function fakeNsAccount() {
   const codes = new Map();
-  const ns = { user: 'cuser000000000000000001', deny: false, exchanges: 0, redirectUri: undefined };
+  const ns = { user: 'cuser000000000000000001', deny: false, exchanges: 0, redirectUri: undefined, challenges: 0 };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://ns');
     if (req.method === 'GET' && url.pathname === '/account-links/authorize') {
       if (url.searchParams.get('service') !== 'cvp-remote' || url.searchParams.get('redirect_uri') !== ns.redirectUri) { res.writeHead(400); res.end(); return; }
       const target = new URL(ns.redirectUri);
       target.searchParams.set('state', url.searchParams.get('state'));
+      const challenge = url.searchParams.get('code_challenge');
+      if (challenge && url.searchParams.get('code_challenge_method') !== 'S256') { res.writeHead(400); res.end(); return; }
+      if (challenge) ns.challenges++;
       if (ns.deny) target.searchParams.set('error', 'access_denied');
-      else { const code = randomUUID(); codes.set(code, ns.user); target.searchParams.set('code', code); }
+      else { const code = randomUUID(); codes.set(code, { user: ns.user, challenge }); target.searchParams.set('code', code); }
       res.writeHead(302, { location: target.toString() }); res.end(); return;
     }
     if (req.method === 'POST' && url.pathname === '/internal/account-links/exchange') {
       ns.exchanges++;
       let body = '';
       for await (const c of req) body += c;
-      const { code, redirectUri } = JSON.parse(body);
+      const { code, redirectUri, codeVerifier } = JSON.parse(body);
       if (req.headers['x-service-key'] !== SERVICE_KEY) { res.writeHead(401); res.end('{}'); return; }
-      const user = codes.get(code);
+      const entry = codes.get(code);
       codes.delete(code);
-      if (!user || redirectUri !== ns.redirectUri) { res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"code":"INVALID_AUTHORIZATION_CODE"}'); return; }
+      const user = entry?.user;
+      const pkceOk = entry?.challenge
+        ? typeof codeVerifier === 'string' && createHash('sha256').update(codeVerifier).digest('base64url') === entry.challenge
+        : codeVerifier === undefined;
+      if (!user || redirectUri !== ns.redirectUri || !pkceOk) { res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"code":"INVALID_AUTHORIZATION_CODE"}'); return; }
       res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ userId: user })); return;
     }
     res.writeHead(404); res.end();
@@ -700,7 +711,7 @@ async function startLinkedRelay(ns, o = {}) {
   const port = await freePort();
   const publicUrl = `http://127.0.0.1:${port}`;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-relay-ns-'));
-  const cfg = { accountBaseUrl: ns.url, serviceName: 'cvp-remote', serviceKey: o.serviceKey ?? SERVICE_KEY, publicUrl, sessionSecret: 'relay-session-secret-0123456789abcdef0123' };
+  const cfg = { accountBaseUrl: ns.url, serviceName: 'cvp-remote', serviceKey: o.serviceKey ?? SERVICE_KEY, publicUrl, sessionSecret: 'relay-session-secret-0123456789abcdef0123', pkce: o.pkce ?? true };
   const sessions = new RelaySessions(cfg.sessionSecret, { dataDir, reuseGraceMs: o.reuseGraceMs });
   const endpoints = new NsAccountLinkEndpoints(cfg, sessions, nsAccountExchange(cfg));
   ns.redirectUri = endpoints.callbackUrl;
@@ -763,7 +774,10 @@ test('NS Account 계정 연결: 웹 로그인 → httpOnly 갱신 쿠키 → acc
   const login = await b.get(`${url}/v1/auth/login`);
   assert.equal(login.status, 302);
   assert.match(login.headers.getSetCookie().join(), /cvp_login_[A-Za-z0-9_-]{22}=.*HttpOnly; SameSite=Lax; Path=\/v1\/auth/);
-  assert.ok(new URL(login.headers.get('location')).searchParams.get('state').length <= 191, 'NS Account state 길이 제한');
+  const authorize = new URL(login.headers.get('location'));
+  assert.ok(authorize.searchParams.get('state').length <= 191, 'NS Account state 길이 제한');
+  assert.match(authorize.searchParams.get('code_challenge'), /^[A-Za-z0-9_-]{43}$/, 'NS Account로 PKCE 전송');
+  assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
   b.jar.clear();
   assert.equal(await b.follow(`${url}/v1/auth/login`), '/#login=ok');
   assert.match([...b.jar.keys()].join(), /cvp_refresh/);
@@ -859,6 +873,12 @@ test('NS Account 계정 연결: state·쿠키 검증, 거부·교환 실패, 설
   const w = browser(bad.url); w.ns = ns.url;
   assert.equal(await w.follow(`${bad.url}/v1/auth/login`), '/#login=failed');
   assert.equal((await fetch(`${bad.url}/v1/auth/config`)).status, 200);
+  // PKCE off (NS Account without confidential PKCE): no challenge, no verifier.
+  const before = ns.challenges;
+  const plain = await startLinkedRelay(ns, { pkce: false });
+  const p = browser(plain.url); p.ns = ns.url;
+  assert.equal(await p.follow(`${plain.url}/v1/auth/login`), '/#login=ok');
+  assert.equal(ns.challenges, before);
   assert.equal((await fetch(`${(await startRelay()).url}/v1/auth/config`)).status, 404, '계정 연결이 없는 Relay');
 
   const base = { CVP_NS_ACCOUNT_SERVICE_NAME: 'cvp-remote', CVP_NS_ACCOUNT_SERVICE_KEY: SERVICE_KEY, CVP_NS_ACCOUNT_BASE_URL: 'https://account.example', CVP_RELAY_PUBLIC_URL: 'https://relay.example', CVP_RELAY_SESSION_SECRET: 'x'.repeat(32) };
@@ -868,6 +888,10 @@ test('NS Account 계정 연결: state·쿠키 검증, 거부·교환 실패, 설
   await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_SESSION_SECRET: 'short' }, undefined, never), /32바이트/);
   await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_PUBLIC_URL: 'http://relay.example' }, undefined, never), /https/);
   await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_PUBLIC_URL: 'https://relay.example/remote' }, undefined, never), /경로/);
+  await assert.rejects(createRelayAuth({ ...base, CVP_NS_ACCOUNT_PKCE: 'yes' }, undefined, never), /CVP_NS_ACCOUNT_PKCE/);
+  assert.equal(nsAccountLinkConfig({ ...base, CVP_NS_ACCOUNT_PKCE: '1' }).pkce, true);
+  assert.equal(nsAccountLinkConfig(base).pkce, false);
+  assert.throws(() => nsAccountLinkConfig({ ...base, CVP_RELAY_PUBLIC_URL: 'http://127.0.0.1:8787', CVP_NS_ACCOUNT_PKCE: '1' }), /https/, 'loopback http 콜백에는 PKCE를 쓰지 않음');
   // CLI redirects only to the loopback listener's /callback on an IP literal.
   const cliLogin = (redirect) => fetch(`${url}/v1/auth/login?client=cli&redirect_uri=${encodeURIComponent(redirect)}&code_challenge=${'c'.repeat(43)}&state=${'s'.repeat(16)}`, { redirect: 'manual' }).then(r => r.status);
   assert.equal(await cliLogin('http://127.0.0.1:5000/callback'), 302);

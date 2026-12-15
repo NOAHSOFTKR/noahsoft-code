@@ -46,6 +46,7 @@ NS Account(`NOAHSOFTKR/oauth2`)는 외부 서비스에 토큰을 발급하지 �
    CVP_NS_ACCOUNT_BASE_URL=https://account.noahsoft.kr
    CVP_RELAY_PUBLIC_URL=https://relay.example.com        # 등록한 redirect_uri는 정확히 {이 값}/v1/auth/callback
    CVP_RELAY_SESSION_SECRET=<32바이트 이상 임의 값>       # Relay 토큰 서명용. 바꾸면 발급된 access 토큰이 모두 무효
+   CVP_NS_ACCOUNT_PKCE=1                                 # NS Account가 confidential PKCE를 지원한 뒤에 켜요(아래 참고)
    cvp relay serve --host 127.0.0.1 --port 8787 --data /var/lib/cvp-relay
    ```
 
@@ -56,6 +57,7 @@ NS Account(`NOAHSOFTKR/oauth2`)는 외부 서비스에 토큰을 발급하지 �
 - 계정 ID는 `ns:<NS Account userId>`예요. 같은 `userId`의 호스트·기기끼리만 연결돼요. `ns:` 접두사는 예약되어 있어서 개발용 인증으로는 만들 수 없어요.
 - Relay 데이터 디렉터리의 `auth-sessions.json`에는 갱신 토큰의 SHA-256 해시만 저장해요. 서비스 키는 저장하지도, 클라이언트로 보내지도 않아요.
 - `CVP_NS_ACCOUNT_ADAPTER`(아래 어댑터 방식)나 `CVP_RELAY_ENV=development`와 함께 설정하면 시작하지 않아요.
+- **PKCE(`CVP_NS_ACCOUNT_PKCE=1`)**: Relay가 NS Account authorize에 `code_challenge`(S256)를, 코드 교환에 `codeVerifier`를 함께 보내요. 콜백 주소의 code가 로그나 Referer로 새어도 verifier 없이는 교환할 수 없어요. verifier는 Relay 키와 `state`로 계산하므로 저장하지 않고 브라우저에도 가지 않아요. NS Account(oauth2)의 confidential PKCE 지원(`NOAHSOFTKR/oauth2` 브랜치 `claude/confidential-pkce`)이 배포되기 전에 켜면 authorize가 `400 PUBLIC_CLIENT_NOT_ALLOWED`로 실패하므로, 기본값은 꺼짐이에요. 배포 후 켜세요. `CVP_RELAY_PUBLIC_URL`이 https일 때만 켤 수 있어요(NS Account는 loopback http 콜백의 PKCE를 데스크톱 클라이언트로 취급해요).
 - 로그인 시작 상태는 Relay 메모리에 저장하지 않아요. `state`(HMAC 서명, 191자 이하)와 서명된 1회용 쿠키(`cvp_login_<state 일부>`)로 확인하고, 사용한 `state`만 10분 동안 기억해요.
 - NS Account 서버(`/account-links/authorize`)는 로그인할 때마다 동의 화면(Account UI)으로 보내요. 이미 연결한 사용자에게 Account UI가 동의를 자동으로 넘기는지는 API 코드만으로는 확인하지 못했어요. 동의 화면이 매번 뜰 수 있어요.
 - **NS Account 교환 한도**: `POST /internal/account-links/exchange`는 호출 IP당 60초에 10회로 제한돼요. 모든 로그인이 Relay 한 곳의 IP에서 교환되므로, Relay 전체에서 분당 로그인 10회가 상한이에요. 넘으면 로그인이 "요청 한도" 오류로 실패해요. 앞단 프록시에서 `/v1/auth/login`·`/v1/auth/callback`에 IP별 요청 제한을 걸어, 한 사용자가 한도를 다 쓰지 못하게 하세요.

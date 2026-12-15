@@ -26,6 +26,11 @@ export interface NsAccountLinkConfig {
   publicUrl: string;
   /** Signs relay access tokens. At least 32 bytes. */
   sessionSecret: string;
+  /**
+   * Sends PKCE (S256) with the account link and the verifier with the exchange, so a leaked callback
+   * code is useless without it. Needs an NS Account that supports PKCE for confidential services.
+   */
+  pkce: boolean;
 }
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
@@ -47,12 +52,18 @@ export function nsAccountLinkConfig(env: NodeJS.ProcessEnv = process.env): NsAcc
   if (!/^[A-Za-z0-9_.-]{1,100}$/.test(serviceName)) throw new Error('CVP_NS_ACCOUNT_SERVICE_NAME 형식이 올바르지 않습니다.');
   const serviceKey = env.CVP_NS_ACCOUNT_SERVICE_KEY?.trim();
   if (!serviceKey || serviceKey.length < 16 || serviceKey.length > 512 || /[\s\x00-\x1f\x7f]/.test(serviceKey)) throw new Error('CVP_NS_ACCOUNT_SERVICE_KEY(NS Account 서비스 키)가 필요합니다.');
+  const pkceValue = env.CVP_NS_ACCOUNT_PKCE?.trim().toLowerCase() ?? '';
+  if (!['', '0', 'false', '1', 'true'].includes(pkceValue)) throw new Error('CVP_NS_ACCOUNT_PKCE는 1/true 또는 0/false여야 합니다.');
   const sessionSecret = env.CVP_RELAY_SESSION_SECRET;
   if (!sessionSecret || Buffer.byteLength(sessionSecret) < 32) throw new Error('CVP_RELAY_SESSION_SECRET에는 32바이트 이상의 임의 값이 필요합니다.');
+  const publicUrl = baseUrl(env.CVP_RELAY_PUBLIC_URL, 'CVP_RELAY_PUBLIC_URL', true);
+  const pkce = pkceValue === '1' || pkceValue === 'true';
+  // NS Account treats PKCE with an http loopback redirect as a public (desktop) client, which the
+  // relay's server-side exchange cannot use.
+  if (pkce && publicUrl.startsWith('http:')) throw new Error('CVP_NS_ACCOUNT_PKCE는 https CVP_RELAY_PUBLIC_URL에서만 쓸 수 있습니다(NS Account는 loopback http 콜백의 PKCE를 데스크톱 클라이언트로 취급합니다).');
   return {
-    serviceName, serviceKey, sessionSecret,
+    serviceName, serviceKey, sessionSecret, pkce, publicUrl,
     accountBaseUrl: baseUrl(env.CVP_NS_ACCOUNT_BASE_URL, 'CVP_NS_ACCOUNT_BASE_URL'),
-    publicUrl: baseUrl(env.CVP_RELAY_PUBLIC_URL, 'CVP_RELAY_PUBLIC_URL', true),
   };
 }
 
@@ -263,16 +274,16 @@ export class RelaySessions implements AccountVerifier {
 // NS Account account-link exchange (server to server)
 // ---------------------------------------------------------------------------
 
-export type ExchangeCode = (code: string, redirectUri: string) => Promise<string>;
+export type ExchangeCode = (code: string, redirectUri: string, codeVerifier?: string) => Promise<string>;
 
 export function nsAccountExchange(cfg: NsAccountLinkConfig, timeoutMs = 10_000): ExchangeCode {
-  return async (code, redirectUri) => {
+  return async (code, redirectUri, codeVerifier) => {
     let res: Response;
     try {
       res = await fetch(`${cfg.accountBaseUrl}/internal/account-links/exchange`, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
         headers: { 'content-type': 'application/json', 'x-service-key': cfg.serviceKey },
-        body: JSON.stringify({ code, redirectUri }),
+        body: JSON.stringify(codeVerifier ? { code, redirectUri, codeVerifier } : { code, redirectUri }),
       });
     } catch { throw new AccountAuthError('NS Account에 연결하지 못했습니다.'); }
     // NS Account limits exchanges per client address; all relay users share the relay's address.
@@ -361,6 +372,12 @@ export class NsAccountLinkEndpoints {
     return `${name}=${value}; HttpOnly; SameSite=${sameSite}; Path=${COOKIE_PATH}; Max-Age=${Math.max(0, Math.floor(maxAgeSec))}${this.secureCookies ? '; Secure' : ''}`;
   }
 
+  /**
+   * PKCE verifier toward NS Account, derived from the (signed) state with the relay key: nothing is
+   * stored and it never reaches the browser. 43 base64url characters (RFC 7636).
+   */
+  private pkceVerifier(state: string) { return b64(createHmac('sha256', this.loginKey).update(`ns-pkce\n${state}`).digest()); }
+
   private mac(kind: string, value: string) { return b64(createHmac('sha256', this.loginKey).update(`${kind}\n${value}`).digest()).slice(0, 32); }
 
   /** Same-origin browser request from the relay's public origin (scheme, host and port). */
@@ -431,6 +448,10 @@ export class NsAccountLinkEndpoints {
     authorize.searchParams.set('service', this.cfg.serviceName);
     authorize.searchParams.set('redirect_uri', this.callbackUrl);
     authorize.searchParams.set('state', state);
+    if (this.cfg.pkce) {
+      authorize.searchParams.set('code_challenge', sha256(this.pkceVerifier(state)));
+      authorize.searchParams.set('code_challenge_method', 'S256');
+    }
     // Lax: the callback arrives as a top-level navigation from the NS Account origin.
     redirect(authorize.toString(), [...this.staleLoginCookies(req), this.cookie(this.loginCookiePrefix + nh, `${value}.${this.mac('cookie', value)}`, STATE_TTL / 1000, 'Lax')]);
   }
@@ -486,7 +507,7 @@ export class NsAccountLinkEndpoints {
     const code = url.searchParams.get('code');
     if (!code || code.length > 512) return back('invalid_request');
     let userId: string;
-    try { userId = await this.exchange(code, this.callbackUrl); }
+    try { userId = await this.exchange(code, this.callbackUrl, this.cfg.pkce ? this.pkceVerifier(state) : undefined); }
     catch (error) {
       this.b?.audit.record('auth.exchange_failed', { message: (error as Error).message });
       return back('server_error');
