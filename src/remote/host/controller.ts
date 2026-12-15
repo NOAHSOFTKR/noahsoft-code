@@ -69,6 +69,9 @@ export class DeviceConnection {
       } else if (event.kind === 'device_revoked') {
         // Other devices' ids are visible only to administrators with access to the whole host.
         if (event.deviceId === device.deviceId || this.isHostAdmin(device)) this.send({ type: 'event', scope: 'host', ts: Date.now(), event });
+      } else if (event.kind === 'emergency_stop' && !this.isHostAdmin(device)) {
+        // Who stopped the host is shown only to host-wide administrators.
+        this.send({ type: 'event', scope: 'host', ts: Date.now(), event: { ...event, by: '다른 기기 또는 호스트' } });
       } else this.send({ type: 'event', scope: 'host', ts: Date.now(), event });
     });
   }

@@ -121,7 +121,10 @@ export async function runRelayCommand(args: string[], flags: { port?: string; ho
   const dataDir = path.resolve(flags.data ?? process.env.CVP_RELAY_DATA_DIR ?? path.join(remoteHome(), 'relay'));
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const origins = process.env.CVP_RELAY_ALLOWED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean);
-  const relay = new RelayServer({ verifier, dataDir, allowedOrigins: origins });
+  const pendingCap = process.env.CVP_RELAY_MAX_PENDING_PER_ADDRESS?.trim();
+  const maxPendingPerAddress = pendingCap ? Number(pendingCap) : undefined;
+  if (maxPendingPerAddress !== undefined && (!Number.isInteger(maxPendingPerAddress) || maxPendingPerAddress < 1)) throw new Error('CVP_RELAY_MAX_PENDING_PER_ADDRESS에는 1 이상의 정수가 필요합니다.');
+  const relay = new RelayServer({ verifier, dataDir, allowedOrigins: origins, maxPendingPerAddress });
   const { url } = await relay.listen(port, hostname);
   process.stdout.write(`${chalk.bold.cyan('CVP Remote Relay')} ${url}  (${env === 'development' ? ui.warn('개발용 인증 — 운영 사용 금지') : 'NS Account 인증'})\n` +
     ui.dim(`데이터: ${dataDir}\nRelay는 암호화된 프레임만 중계하며 세션 내용과 공급자 자격 증명을 볼 수 없습니다.\n`));

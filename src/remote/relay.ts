@@ -46,7 +46,6 @@ interface Conn {
   account: AccountIdentity;
   hostId: string;
   deviceId?: string;
-  expiry?: NodeJS.Timeout;
   tokens: number;
   lastRefill: number;
   frames: number;
@@ -64,7 +63,10 @@ export interface RelayOptions {
   maxConnections?: number;
   /** Messages per second per connection (token bucket). */
   rateLimit?: number;
-  /** Unauthenticated sockets per remote address. */
+  /**
+   * Unauthenticated sockets per remote address. Off by default: behind a reverse proxy every client
+   * shares the proxy's address, so only enable it when clients connect to the relay directly.
+   */
   maxPendingPerAddress?: number;
   /** Registered devices (including revoked) per host, and hosts per account. */
   maxDevicesPerHost?: number;
@@ -105,7 +107,7 @@ export class RelayServer {
       }
       // Unauthenticated sockets count too, and one address may hold only a few of them.
       const ip = req.socket.remoteAddress ?? '';
-      if (this.conns.size + this.unauthenticated >= (o.maxConnections ?? 2000) || (this.pendingByIp.get(ip) ?? 0) >= (o.maxPendingPerAddress ?? 20)) {
+      if (this.conns.size + this.unauthenticated >= (o.maxConnections ?? 2000) || (o.maxPendingPerAddress !== undefined && (this.pendingByIp.get(ip) ?? 0) >= o.maxPendingPerAddress)) {
         socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
@@ -304,11 +306,6 @@ export class RelayServer {
   private open(ws: WebSocket, auth: RelayAuth, account: AccountIdentity): Conn {
     const c: Conn = { id: randomUUID(), ws, role: auth.role, account, hostId: auth.hostId, deviceId: auth.deviceId, tokens: this.burst(), lastRefill: Date.now(), frames: 0, alive: true };
     this.conns.set(c.id, c);
-    // An account token is valid for its lifetime only; the client reconnects with a fresh one.
-    if (account.expiresAt !== undefined) {
-      c.expiry = setTimeout(() => { this.send(c, { t: 'error', code: 'token_expired', message: '계정 토큰이 만료되었습니다.' }); ws.close(4001, 'token_expired'); }, Math.max(0, Math.min(account.expiresAt - Date.now(), 2 ** 31 - 1)));
-      c.expiry.unref();
-    }
     if (c.role === 'host') {
       const previous = this.hosts.get(c.hostId);
       this.hosts.set(c.hostId, c);
@@ -323,7 +320,6 @@ export class RelayServer {
   private drop(c: Conn) {
     if (!this.conns.delete(c.id)) return;
     clearTimeout(c.timer);
-    clearTimeout(c.expiry);
     this.audit.record('relay.disconnect', { conn: c.id, role: c.role, host: c.hostId, device: c.deviceId });
     if (c.role === 'host') {
       if (this.hosts.get(c.hostId) === c) {

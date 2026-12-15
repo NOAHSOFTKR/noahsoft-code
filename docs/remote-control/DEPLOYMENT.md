@@ -49,6 +49,8 @@ CVP_NS_ACCOUNT_ADAPTER=/etc/cvp/ns-account-adapter.mjs cvp relay serve --host 12
 
 - `CVP_RELAY_ENV`를 설정하지 않으면 **운영 모드**예요. 운영 모드에서는 어댑터가 없으면 시작하지 않아요.
 - TLS는 앞단 리버스 프록시(nginx, Caddy 등)에서 처리하고, Relay는 루프백에 바인딩하세요. WebSocket 업그레이드(`/v1/connect`)를 전달해야 해요.
+- 클라이언트가 Relay에 직접 붙는 배포라면 `CVP_RELAY_MAX_PENDING_PER_ADDRESS=20`처럼 주소별 인증 전 연결 수를 제한할 수 있어요. 리버스 프록시 뒤에서는 모든 클라이언트가 프록시 주소로 보이므로 켜지 말고, 프록시에서 IP별 연결 제한을 거세요.
+- 계정 토큰은 연결 시점에 검증해요. 호스트의 `CVP_REMOTE_ACCOUNT_TOKEN`이 만료되면 다음 재연결부터 거부되고 호스트는 Relay 연결을 멈추므로, 만료 전에 새 토큰으로 호스트를 재시작하세요(NS Account 토큰 갱신 방식은 연동 규격 확정 후 연결 필요). 기기도 토큰이 만료되면 다시 로그인해야 해요.
 - 다른 도메인에서 Web을 제공한다면 `CVP_RELAY_ALLOWED_ORIGINS=https://remote.example.com`.
 - Relay 프로세스 환경에서 공급자 자격 증명 변수(`ANTHROPIC_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, WIF 관련 변수 등)는 시작 시 제거돼요. Relay에 이 값들을 넣지 마세요.
 - 데이터 디렉터리: `registry.json`(호스트·기기 공개키와 계정 매핑), `relay-audit.log`(해시 체인 감사 로그). 비밀값은 저장하지 않아요.
