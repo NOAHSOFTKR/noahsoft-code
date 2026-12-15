@@ -1,0 +1,163 @@
+# NOAHSOFT Code Remote Control — 배포·운영 가이드
+
+> 이 문서는 구성 방법을 설명해요. 이 변경에서는 운영 배포, `main` 병합, 실제 서버 대상 보안 점검을 하지 않았어요.
+
+## 구성 요소
+
+| 구성 요소 | 실행 위치 | 명령 | 하는 일 |
+|---|---|---|---|
+| Host Session Controller / Headless Session Manager | 사용자 PC·개발 서버 | `cvp remote-control`, `cvp --remote`, `/remote start` | AgentSession 실행, 승인·대기열·비용·복구 관리 |
+| Remote Connector | 호스트 프로세스 안 | (자동) | Relay에 아웃바운드 연결, 기기 핸드셰이크 |
+| Remote Relay | 서버 | `cvp relay serve` | 계정 인증, 연결 중계, Web 정적 파일 제공 |
+| Remote Web Client | 브라우저(PWA) | Relay 주소로 접속 | 원격 UI |
+
+호스트는 **아웃바운드 연결만** 해요. 호스트 쪽에 포트를 열 필요가 없어요.
+
+## 1. 빌드
+
+```bash
+npm ci
+```
+
+```bash
+npm run build
+```
+
+`dist/`(CLI·Relay)와 `dist/web/`(PWA)가 만들어져요. Relay는 기본으로 `dist/web`을 제공해요.
+
+## 2. Relay
+
+### 운영 (NS Account)
+
+NS Account의 실제 토큰 검증 규격은 이 저장소에서 확인할 수 없어서, 검증은 **어댑터 모듈**로 분리했어요. 운영자는 아래 함수를 내보내는 모듈을 작성해야 해요.
+
+```js
+// /etc/cvp/ns-account-adapter.mjs
+export async function verifyAccountToken(token) {
+  // NS Account 규격에 맞춰 서명·만료·발급자·대상(audience)을 검증하세요.
+  // 성공 시: { accountId: 'acct_123', subject: 'user@example', expiresAt?: 1767225600000 }
+  // 실패 시: throw
+}
+```
+
+- `accountId`는 `[A-Za-z0-9_.:-]{1,128}`이어야 해요. 같은 `accountId`의 호스트·기기끼리만 연결돼요.
+- 개발용 토큰(`cvpdev.` 접두사)은 운영 검증기가 항상 거부해요.
+
+```bash
+CVP_NS_ACCOUNT_ADAPTER=/etc/cvp/ns-account-adapter.mjs cvp relay serve --host 127.0.0.1 --port 8787 --data /var/lib/cvp-relay
+```
+
+- `CVP_RELAY_ENV`를 설정하지 않으면 **운영 모드**예요. 운영 모드에서는 어댑터가 없으면 시작하지 않아요.
+- TLS는 앞단 리버스 프록시(nginx, Caddy 등)에서 처리하고, Relay는 루프백에 바인딩하세요. WebSocket 업그레이드(`/v1/connect`)를 전달해야 해요.
+- 다른 도메인에서 Web을 제공한다면 `CVP_RELAY_ALLOWED_ORIGINS=https://remote.example.com`.
+- Relay 프로세스 환경에서 공급자 자격 증명 변수(`ANTHROPIC_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, WIF 관련 변수 등)는 시작 시 제거돼요. Relay에 이 값들을 넣지 마세요.
+- 데이터 디렉터리: `registry.json`(호스트·기기 공개키와 계정 매핑), `relay-audit.log`(해시 체인 감사 로그). 비밀값은 저장하지 않아요.
+
+nginx 예:
+
+```nginx
+location / {
+  proxy_pass http://127.0.0.1:8787;
+  proxy_http_version 1.1;
+  proxy_set_header Upgrade $http_upgrade;
+  proxy_set_header Connection "upgrade";
+  proxy_set_header Host $host;
+  proxy_read_timeout 120s;
+}
+```
+
+### 개발
+
+```bash
+export CVP_RELAY_ENV=development
+```
+
+```bash
+export CVP_RELAY_DEV_SECRET="$(openssl rand -base64 48)"
+```
+
+```bash
+cvp relay serve
+```
+
+- 개발용 인증은 `CVP_RELAY_ENV=development`이고 `NODE_ENV`가 `production`이 아닐 때만 동작해요. 그 외에는 생성 단계에서 예외가 나요.
+- 개발용 Relay는 루프백에만 바인딩돼요(같은 네트워크 테스트는 `CVP_RELAY_DEV_ALLOW_LAN=1`을 명시).
+- 개발용 토큰 발급: `cvp relay dev-token <accountId>`.
+
+## 3. 호스트
+
+```bash
+export CVP_REMOTE_RELAY_URL=https://relay.example.com
+```
+
+또는 `cvp config set remoteRelayUrl https://relay.example.com`. 원격 Relay는 `https`/`wss`만 허용돼요(`http`는 localhost만).
+
+계정 토큰:
+- 운영: `CVP_REMOTE_ACCOUNT_TOKEN`에 NS Account 토큰(발급 방식은 NS Account 연동 시 확정 필요).
+- 개발: `CVP_RELAY_ENV=development`, `CVP_RELAY_DEV_SECRET`(Relay와 같은 값), `CVP_REMOTE_DEV_ACCOUNT=<accountId>`.
+
+모델 공급자 인증은 기존 방식 그대로이고, 호스트 밖으로 나가지 않아요.
+
+```bash
+cvp --auth api-key remote-control
+```
+
+```bash
+cvp --auth wif remote-control
+```
+
+```bash
+cvp --auth wif -c --remote
+```
+
+- `remote-control`: 헤드리스 호스트. 세션은 터미널·원격 연결과 무관하게 계속 실행되고 `~/.cvp/remote/host-state.json`에 저장돼요. 기기가 없거나 `--pair`면 페어링 링크를 출력해요. 대화형 터미널에서는 `pair`, `status`, `devices`, `revoke <id>`, `estop`, `quit` 명령을 쓸 수 있어요.
+- `--remote` / `/remote start`: 지금 터미널 세션을 원격에 연결해요. `/remote status`, `/remote pair`, `/remote stop`.
+- 기기 권한 제한: `cvp remote-control --pair --grant view,approve`.
+- 권한 상한은 호스트의 권한 모드(`--permission-mode`, `CVP_PERMISSION_MODE`, config)예요. 원격은 이보다 높일 수 없어요.
+- 원격 승인 만료: `cvp config set remoteApprovalTimeoutSeconds 600`(최소 30초, 기본 900초).
+
+오프라인 관리:
+
+```bash
+cvp remote devices
+```
+
+```bash
+cvp remote revoke <deviceId>
+```
+
+```bash
+cvp remote audit verify
+```
+
+실행 중인 호스트는 `devices.json` 변경을 감지해 폐기를 즉시 반영해요.
+
+### 서비스로 실행 (systemd 예)
+
+```ini
+[Service]
+WorkingDirectory=/srv/project
+Environment=CVP_REMOTE_RELAY_URL=https://relay.example.com
+EnvironmentFile=/etc/cvp/host.env   # ANTHROPIC_API_KEY 또는 WIF 설정, CVP_REMOTE_ACCOUNT_TOKEN
+ExecStart=/usr/bin/cvp --auth api-key remote-control
+Restart=on-failure
+KillSignal=SIGTERM
+```
+
+재시작 시 실행 중이던 요청은 다시 실행되지 않고, 대기열은 정지 상태로 보존돼요.
+
+## 4. 기기 연결
+
+1. 호스트가 출력한 링크를 휴대폰·브라우저에서 열어요(QR로 옮겨도 돼요).
+2. 화면의 **호스트 지문**이 호스트 터미널의 지문과 같은지 확인해요.
+3. 운영에서는 NS Account 토큰을 입력해요(로그인 연동은 NS Account 규격 확정 후 연결 필요).
+4. 홈 화면에 추가하면 PWA로 실행돼요. 기기 키는 브라우저 IndexedDB에 추출 불가 키로 저장돼요.
+
+## 5. 운영 점검 목록
+
+- [ ] Relay는 TLS 뒤, 루프백 바인딩
+- [ ] `CVP_RELAY_ENV` 미설정(운영) 및 NS Account 어댑터 검증 완료
+- [ ] Relay 환경에 공급자 자격 증명 없음
+- [ ] 호스트 `~/.cvp/remote/` 권한 0700/0600 유지(호스트 신원 키 포함)
+- [ ] 감사 로그 주기적 `cvp remote audit verify`
+- [ ] 분실 기기는 `cvp remote revoke` 또는 Web의 기기 관리에서 해제

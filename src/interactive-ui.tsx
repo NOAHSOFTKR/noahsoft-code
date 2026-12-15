@@ -625,6 +625,14 @@ export class InteractiveInput extends EventEmitter {
     this.changed();
   }
 
+  /** Prompt from a remote device: enters the same FIFO as a local submission (never answers a question). */
+  enqueueRemote(text: string) {
+    if (this.closed) return;
+    const value = clean(text);
+    if (!value.trim()) return;
+    this.dispatch(value, false);
+  }
+
   readLine(prompt: string, signal?: AbortSignal): Promise<string | null> {
     this.prompt = clean(prompt); this.changed();
     if (signal) return this.ask(prompt, signal);
