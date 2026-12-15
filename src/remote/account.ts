@@ -186,15 +186,18 @@ export class NsAccountTokenProvider implements AccountTokenSource {
 
   private async fetch(): Promise<string> {
     let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
     let result: unknown;
     try {
       result = await Promise.race([
         this.provider(),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), this.options.timeoutMs ?? 30_000); timer.unref(); }),
+        new Promise((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(new Error('timeout')); }, this.options.timeoutMs ?? 30_000); timer.unref(); }),
       ]);
     } catch {
       // The provider's own message may carry credentials or endpoints; keep it out of logs and status.
-      throw new AccountAuthError('NS Account 토큰 공급 모듈에서 토큰을 받지 못했습니다.');
+      throw new AccountAuthError(timedOut
+        ? 'NS Account 토큰 공급 모듈이 제한 시간 안에 응답하지 않아 토큰을 받지 못했습니다.'
+        : 'NS Account 토큰 공급 모듈에서 토큰을 받지 못했습니다(모듈이 오류를 던짐).');
     } finally { clearTimeout(timer); }
     const parsed = ProviderResult.safeParse(result);
     if (!parsed.success) throw new AccountAuthError('NS Account 토큰 공급 결과가 올바르지 않습니다.');

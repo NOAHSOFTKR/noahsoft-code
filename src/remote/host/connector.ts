@@ -74,6 +74,7 @@ export class RemoteConnector {
 
   start(): void {
     this.stopped = false;
+    this.authFailures = 0;
     this.connect();
   }
 
@@ -102,18 +103,24 @@ export class RemoteConnector {
   private connect() {
     if (this.stopped) return;
     this.state = 'connecting';
+    // Get the account token before opening the socket, so a slow token provider does not run
+    // into the relay's authentication timeout.
+    this.o.tokens.getToken().then(token => this.openSocket(token), (error) => {
+      if (this.stopped) return;
+      this.lastError = `계정 토큰을 가져오지 못했습니다: ${(error as Error).message}`;
+      this.state = 'offline';
+      this.scheduleReconnect();
+    });
+  }
+
+  private openSocket(token: string) {
+    if (this.stopped) return;
     let ws: WebSocket;
     try { ws = new WebSocket(relaySocketUrl(this.o.relayUrl), { maxPayload: 2_000_000, handshakeTimeout: 15_000 }); }
     catch (error) { this.lastError = (error as Error).message; this.state = 'offline'; this.scheduleReconnect(); return; }
     this.ws = ws;
-    ws.on('open', async () => {
-      try {
-        const token = await this.o.tokens.getToken();
-        ws.send(JSON.stringify({ t: 'auth', v: RELAY_VERSION, role: 'host', token, hostId: this.o.identity.hostId, hostName: this.o.identity.hostName }));
-      } catch (error) {
-        this.lastError = `계정 토큰을 가져오지 못했습니다: ${(error as Error).message}`;
-        ws.close();
-      }
+    ws.on('open', () => {
+      ws.send(JSON.stringify({ t: 'auth', v: RELAY_VERSION, role: 'host', token, hostId: this.o.identity.hostId, hostName: this.o.identity.hostName }));
     });
     ws.on('message', (raw) => { void this.onRelayMessage(ws, raw.toString()); });
     ws.on('close', () => {
@@ -157,9 +164,9 @@ export class RemoteConnector {
         return;
       case 'error':
         this.lastError = `${msg.code}: ${msg.message}`;
+        if (msg.code === 'unauthorized') this.o.tokens.invalidate?.();
         if (msg.code === 'unauthorized' && this.o.tokens.invalidate && ++this.authFailures <= 2) {
           // A refreshable token source gets a fresh token on the next connection attempt.
-          this.o.tokens.invalidate();
           this.log('Relay가 계정 토큰을 거부해 새 토큰으로 다시 연결합니다.');
         } else if (['unauthorized', 'forbidden', 'bad_auth'].includes(msg.code)) { this.state = 'rejected'; this.stopped = true; }
         this.log(`Relay 오류: ${this.lastError}`);

@@ -622,6 +622,20 @@ test('기기: 계정 토큰 거부 시 refreshToken으로 한 번 갱신 후 재
   assert.equal(asked, 1);
   assert.equal((await verifier.verify(saved[0])).accountId, 'acct-1');
 
+  // Cold start with an expired stored token: connect() refreshes once instead of failing.
+  const cold = [];
+  const coldClient = new RemoteClient({
+    creds: { ...creds, token: 'cvpdev.expired.token' }, identity, socket, clientName: 'test', requestTimeoutMs: 5000,
+    refreshToken: async () => verifier.mint('acct-1', 'device', 3600), onTokenRefreshed: (t) => { cold.push(t); },
+  });
+  cleanups.push(async () => coldClient.close());
+  await coldClient.connect();
+  assert.equal(coldClient.state, 'online');
+  assert.equal(cold.length, 1);
+  coldClient.close();
+  const noRefresh = new RemoteClient({ creds: { ...creds, token: 'cvpdev.expired.token' }, identity, socket, clientName: 'test', requestTimeoutMs: 5000, refreshToken: async () => undefined });
+  await assert.rejects(noRefresh.connect(), (e) => e.code === 'unauthorized');
+
   const failing = new RemoteClient({ creds: { ...creds, token: saved[0] }, identity, socket, clientName: 'test', requestTimeoutMs: 5000, refreshToken: async () => undefined });
   cleanups.push(async () => failing.close());
   client.close();

@@ -169,7 +169,14 @@ export class RemoteClient {
   /** Resolves after the first successful handshake and hello. */
   async connect(): Promise<HostInfoView> {
     this.closed = false;
-    return this.open();
+    this.tokenRefreshTried = false;
+    try {
+      return await this.open();
+    } catch (e) {
+      // An expired stored token (e.g. app cold start) gets one refresh attempt before failing.
+      if ((e as RemoteClientError).code === 'unauthorized' && await this.refreshToken()) return this.open();
+      throw e;
+    }
   }
 
   private async open(): Promise<HostInfoView> {
@@ -248,18 +255,25 @@ export class RemoteClient {
   }
 
   private async refreshAfterRefusal() {
-    const fail = () => { this.closed = true; this.setState('failed', '계정 인증이 만료되었거나 거부되었습니다. 다시 로그인하세요.'); };
-    if (!this.o.refreshToken || this.tokenRefreshTried) return fail();
+    if (await this.refreshToken()) { this.scheduleReconnect(); return; }
+    if (this.closed) return;
+    this.closed = true;
+    this.setState('failed', '계정 인증이 만료되었거나 거부되었습니다. 다시 로그인하세요.');
+  }
+
+  /** Asks refreshToken once per successful connection; true when a new token is now in use. */
+  private async refreshToken(): Promise<boolean> {
+    if (!this.o.refreshToken || this.tokenRefreshTried) return false;
     this.tokenRefreshTried = true;
     this.refreshing = true;
     let token: string | undefined;
     try { token = (await this.o.refreshToken(this.o.creds.token))?.trim(); } catch { token = undefined; }
     finally { this.refreshing = false; }
-    if (this.closed) return;
-    if (!token || token === this.o.creds.token || token.length > 16_384 || /[\s\x00-\x1f\x7f]/.test(token)) return fail();
+    if (this.closed) return false;
+    if (!token || token === this.o.creds.token || token.length > 16_384 || /[\s\x00-\x1f\x7f]/.test(token)) return false;
     this.o.creds = { ...this.o.creds, token };
     try { await this.o.onTokenRefreshed?.(token); } catch { /* persisting is best effort; the client keeps the new token */ }
-    this.scheduleReconnect();
+    return true;
   }
 
   /** Forces a reconnect now (e.g. after the app returns to the foreground). */
