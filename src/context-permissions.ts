@@ -31,9 +31,9 @@ export const ACTION_LABELS: Record<ActionKind, string> = {
 /** 고위험 행위를 사용자 문장이 실제로 가리키는지 확인하는 보조 어휘(한국어·영어). 모델 환각 방지용 이중 확인이다. */
 const HIGH_RISK_WORDS: Partial<Record<ActionKind, RegExp>> = {
   delete: /삭제|지우|지워|제거|없애|비워|정리|clean|delete|remove|\brm\b|erase|purge|wipe/i,
-  install: /설치|의존성|패키지|라이브러리|install|add|dependenc|package|\bnpm\s+(i|ci)\b|pip|upgrade|update|업데이트|업그레이드/i,
+  install: /설치|의존성|패키지|라이브러리|install|\badd\b|dependenc|\bpackages?\b|\bnpm\s+(i|ci)\b|\bpip\b|\bupgrade\b|\bupdate\b|업데이트|업그레이드/i,
   git_remote: /push|푸시|푸쉬|올려|원격|remote|pull|풀|fetch|clone|배포|deploy|업로드|upload|publish|sync|동기화/i,
-  network: /curl|wget|다운로드|내려받|download|fetch|http|url|네트워크|network|요청|request|api|웹|web|인터넷|internet/i,
+  network: /curl|wget|다운로드|내려받|download|\bfetch\b|https?:|\burl\b|네트워크|network|인터넷|internet/i,
   process: /kill|종료|프로세스|process|중지|죽여|끄|stop|restart|재시작/i,
 };
 
@@ -124,7 +124,8 @@ export interface DecisionRecord {
   answeredBy?: string;
 }
 
-export interface MessageRecord { id: string; at: string; turn: number; source: 'prompt' | 'steer'; text: string }
+/** deferred: auto가 아닐 때 받아 해석을 미룬 메시지(auto로 돌아오면 순서대로 해석) */
+export interface MessageRecord { id: string; at: string; turn: number; source: 'prompt' | 'steer'; text: string; deferred?: boolean }
 
 export interface InterpretationRecord {
   messageId: string;
@@ -318,7 +319,15 @@ function normalizeScopePath(raw: string, cwd: string): string | undefined {
   }
   value = value.replace(/^\.\/+/, '').replace(/\/+$/, '');
   if (value.split('/').some(part => part === '..')) return undefined;
-  return value || '.';
+  if (!value || value === '.') return '.';
+  // 와일드카드 앞의 고정 경로는 심볼릭 링크를 풀어 실제 경로 기준으로 맞춘다(요청 경로도 실제 경로로 비교한다).
+  const parts = value.split('/');
+  const wild = parts.findIndex(part => /[*?]/.test(part));
+  const fixed = (wild < 0 ? parts : parts.slice(0, wild)).join('/');
+  if (!fixed) return value;
+  const real = relativeToRoot(path.join(cwd, fixed), cwd);
+  if (real === undefined) return undefined;
+  return [real || '.', ...(wild < 0 ? [] : parts.slice(wild))].join('/').replace(/^\.\//, '');
 }
 
 function normalizeCommand(raw: string): string | undefined {
@@ -334,6 +343,22 @@ function normalizeText(text: string): string {
 function quoted(text: string, within: string): boolean {
   const q = normalizeText(text);
   return q.length > 0 && normalizeText(within).includes(q);
+}
+
+/** 허용 근거로 쓸 만큼 구체적인 문구인지. "a", "do"처럼 어디에나 들어가는 짧은 조각은 근거가 될 수 없다. */
+function substantial(text: string | undefined, min: number): boolean {
+  return !!text && normalizeText(text).replace(/[\s.,!?~…·]/g, '').length >= min;
+}
+
+/** 작업 폴더 기준 상대 경로를 심볼릭 링크를 풀지 않은 표기 그대로 구한다. 밖이면 null */
+function lexicalRel(target: string, root: string): string | null {
+  const norm = (value: string) => (caseless ? value.toLowerCase() : value);
+  const abs = norm(path.resolve(target));
+  for (const base of new Set([path.resolve(root), realish(root)])) {
+    const rel = path.relative(norm(base), abs);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) return rel.split(path.sep).join('/');
+  }
+  return null;
 }
 
 function clip(text: string, max: number): string {
@@ -391,17 +416,50 @@ export function classifyInvocation(invocation: ShellInvocation, cwd: string): Re
   const action = (kind: ActionKind, paths: (string | undefined)[] = []): RequestedAction => ({ kind, detail: clip(detail, 300), paths, tokens });
   if (REMOVERS.has(name)) return action('delete', pathArgs(args, cwd, true));
   if (MUTATORS.has(name)) {
-    if (name === 'sed' && !args.some(arg => arg !== null && /^-[a-zA-Z]*i/.test(arg)) && !args.includes('--in-place')) return action('read', pathArgs(args, cwd));
-    if (name === 'tar' && !args.some(arg => arg !== null && /^-?[a-zA-Z]*[xc]/.test(arg))) return action('read', pathArgs(args, cwd));
+    if (name === 'sed') {
+      // sed 스크립트의 w·W(파일 쓰기)와 e(명령 실행)는 읽기가 아니다. 패턴 안의 글자와 구분할 수 없으면 보수적으로 본다.
+      if (args.some(arg => arg === null)) return action('run');
+      const script = args.filter((arg): arg is string => arg !== null && !arg.startsWith('-')).slice(0, 1).concat(args.flatMap((arg, i) => arg === '-e' || arg === '--expression' ? [args[i + 1] ?? ''] : []));
+      if (script.some(text => /e/.test(text))) return action('run');
+      if (args.some(arg => /^-[a-zA-Z]*i|^--in-place/.test(arg ?? '')) || script.some(text => /[wW]/.test(text))) return action('edit', pathArgs(args, cwd, true));
+      return action('read', pathArgs(args, cwd));
+    }
+    if (name === 'tar') {
+      // 목록 보기(t)만 읽기. 첫 인자는 대시 없는 묶음 옵션(tf)일 수 있다.
+      const bundle = (arg: string | null) => arg !== null && /^-?[a-zA-Z]+$/.test(arg) && !arg.startsWith('--');
+      const lists = args.includes('--list') || (bundle(args[0]) && args[0]!.includes('t')) || args.some(arg => arg !== null && /^-[a-zA-Z]+$/.test(arg) && arg.includes('t'));
+      const writes = args.some((arg, i) => arg === null || /^--(extract|get|create|append|update|delete|to-command|use-compress-program|checkpoint-action|info-script|new-volume-script|catenate|concatenate)/.test(arg) ||
+        ((i === 0 ? bundle(arg) : /^-[a-zA-Z]+$/.test(arg)) && /[xcruAdIF]/.test(arg.replace(/^-/, ''))));
+      if (lists && !writes) return action('read', pathArgs(args, cwd));
+    }
     return action('edit', pathArgs(args, cwd, true));
   }
-  if (READ_ONLY.has(name)) return action('read', pathArgs(args, cwd));
+  if (READ_ONLY.has(name)) {
+    // 읽기 명령이라도 결과를 파일에 쓰거나 다른 프로그램을 실행하는 옵션이 있으면 읽기가 아니다.
+    const has = (re: RegExp) => args.some(arg => arg !== null && re.test(arg));
+    const positional = args.filter(arg => arg === null || !arg.startsWith('-'));
+    if (name === 'find') {
+      if (has(/^-delete$/)) return action('delete', pathArgs(args, cwd, true));
+      if (has(/^-(fprint0?|fprintf|fls)$/)) return action('edit', pathArgs(args, cwd, true));
+    }
+    if ((name === 'sort' && has(/^-o|^--output/)) || (name === 'tree' && has(/^-o$/)) || (name === 'yq' && has(/^-i|^--inplace/)) ||
+        ((name === 'uniq' || name === 'xxd') && positional.length >= 2)) return action('edit', pathArgs(args, cwd, true));
+    if ((name === 'less' || name === 'more') && has(/^-|^\+/)) return action('run');
+    if (name === 'date' && has(/^-s|^--set/)) return action('run');
+    return action('read', pathArgs(args, cwd));
+  }
   if (PROCESS_KILLERS.has(name)) return action('process');
   if (NETWORK.has(name)) return action('network');
   if (SYSTEM_INSTALLERS.has(name)) return action('install');
   if (name === 'git') {
-    const { word } = firstWord(args, ['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+    const { index: sub, word } = firstWord(args, ['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
     if (word === null) return action('run');
+    // 명령줄 설정(-c core.pager=… 등)과 외부 프로그램을 여는 옵션은 임의 실행이 될 수 있다.
+    const globals = sub < 0 ? args : args.slice(0, sub);
+    if (globals.some(arg => arg === null || /^(-c|--config-env|--exec-path)/.test(arg))) return action('run');
+    const rest = sub < 0 ? [] : args.slice(sub + 1);
+    if (rest.some(arg => arg === null || /^(-O|--open-files-in-pager|--ext-diff|--textconv|--exec|--upload-pack|--receive-pack)/.test(arg))) return action('run');
+    if (rest.some(arg => /^--output(=|$)/.test(arg ?? ''))) return action('edit', pathArgs(rest.flatMap(arg => arg?.startsWith('--output=') ? [arg.slice(9)] : []), cwd, true));
     if (word === '' || GIT_READ.has(word)) return action('read');
     if (word === 'branch' && !args.some(arg => arg !== null && /^-(d|D|m|M|c|C)$|^--(delete|move|copy)$/.test(arg)) && args.filter(arg => arg !== null && !arg.startsWith('-')).length <= 1) return action('read');
     if (word === 'remote' && args.filter(arg => arg !== null && !arg.startsWith('-')).length <= 1) return action('read');
@@ -416,7 +474,8 @@ export function classifyInvocation(invocation: ShellInvocation, cwd: string): Re
     if (word === '' ) return action('run');
     if (word === 'test' || word === 't' || word === 'tst') return action('test');
     if (INSTALL_VERBS.has(word)) return action('install');
-    if (['list', 'ls', 'outdated', 'view', 'info', 'why', 'explain', 'config', 'help', 'version', '--version', '-v', 'whoami', 'root', 'bin', 'prefix'].includes(word)) return action('read');
+    if (word === 'config' || word === 'c') return ['get', 'list', 'ls'].includes(args[index + 1] ?? '') ? action('read') : action('install');
+    if (['list', 'ls', 'outdated', 'view', 'info', 'why', 'explain', 'help', 'version', '--version', '-v', 'whoami', 'root', 'bin', 'prefix'].includes(word)) return action('read');
     if (word === 'publish' || word === 'unpublish' || word === 'login' || word === 'adduser' || word === 'deprecate') return action('network');
     const script = word === 'run' || word === 'run-script' ? args[index + 1] : name === 'npm' ? undefined : word;
     if (script === null) return action('run');
@@ -448,7 +507,8 @@ export function classifyInvocation(invocation: ShellInvocation, cwd: string): Re
     const mod = m >= 0 ? args[m + 1] : undefined;
     if (mod === 'pytest' || mod === 'unittest') return action('test');
     if (mod === 'pip' && ['install', 'uninstall', 'download'].includes(args[m + 2] ?? '')) return action('install');
-    if (mod === 'pip') return action('read');
+    if (mod === 'pip' && ['list', 'show', 'freeze', 'check', '--version'].includes(args[m + 2] ?? '')) return action('read');
+    if (mod === 'pip') return action('install');
     if (mod === 'build' || mod === 'mypy' || mod === 'ruff' || mod === 'black') return action('build');
     return action('run');
   }
@@ -477,6 +537,10 @@ export function requestedActions(toolName: string, input: Record<string, unknown
     const invocations = shell?.invocations;
     if (!invocations || invocations.length >= 64) return undefined;
     const actions = invocations.filter(item => !item.wrapper).map(item => classifyInvocation(item, cwd));
+    // 출력 리디렉션(> 파일)은 그 파일의 수정이다. 대상을 정적으로 알 수 없으면 경로 미상으로 둔다.
+    const writes = shell?.writes ?? [];
+    if (writes.length >= 64) return undefined;
+    if (writes.length) actions.push({ kind: 'edit', detail: clip(`> ${writes.map(item => item ?? '<동적>').join(', ')}`, 300), paths: writes.map(item => (item === null ? undefined : path.resolve(cwd, item))) });
     return actions.length ? actions : [{ kind: 'read', detail: clip(String(input.command ?? ''), 300), paths: [] }];
   }
   if (toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit') {
@@ -530,6 +594,11 @@ export class ContextualPermissions {
   private lastAssistant = '';
   private suspended?: { reason: string; untilTurnEnd: boolean };
   private pending = new Set<Promise<unknown>>();
+  /** 해석을 순서대로 하나씩 진행한다(앞 메시지의 철회가 뒤 메시지 해석보다 먼저 반영되도록). */
+  private chain: Promise<void> = Promise.resolve();
+  /** auto가 아닐 때 받아 해석을 미룬 메시지 */
+  private deferred: { message: MessageRecord; assistantText: string }[] = [];
+  private deferredOverflow = false;
   private listeners = new Set<ApprovalListener>();
   private waiters = new Map<string, (answer: ApprovalAnswer, by: string) => void>();
   private interpretTimeoutMs: number;
@@ -568,12 +637,13 @@ export class ContextualPermissions {
     this.file = storeFile(sessionId);
     const buffered = this.buffer;
     this.buffer = [];
-    this.loadFile();
+    // 세션 ID가 늦게 정해져도(-c 등) 이번 실행에서 이미 받은 턴 범위 권한은 만료하지 않는다.
+    this.loadFile(new Set(this.grants.keys()));
     for (const event of buffered) this.write(event);
   }
 
   private resetMemory(): void {
-    this.grants.clear(); this.prohibitions.clear(); this.decisions = []; this.messages = []; this.interpretations = [];
+    this.grants.clear(); this.prohibitions.clear(); this.decisions = []; this.messages = []; this.interpretations = []; this.deferred = [];
     this.buffer = []; this.turn = 0; this.lastAssistant = ''; this.suspended = undefined; this.eventCount = 0;
   }
 
@@ -589,7 +659,7 @@ export class ContextualPermissions {
     }
   }
 
-  private loadFile(): void {
+  private loadFile(local: Set<string> = new Set()): void {
     if (!this.file) return;
     let text: string;
     try {
@@ -607,7 +677,7 @@ export class ContextualPermissions {
     }
     // 프로세스가 바뀌면 일회성·턴 범위 권한은 이어받지 않는다. 철회·만료된 권한은 상태 기록이 있으므로 되살아나지 않는다.
     for (const grant of this.grants.values()) {
-      if (grant.status === 'active' && grant.scope !== 'session') this.setStatus(grant, 'expired', 'system', '세션 재개 시 일회성·턴 범위 권한은 이어받지 않음');
+      if (grant.status === 'active' && grant.scope !== 'session' && !local.has(grant.id)) this.setStatus(grant, 'expired', 'system', '세션 재개 시 일회성·턴 범위 권한은 이어받지 않음');
     }
     for (const prohibition of this.prohibitions.values()) {
       // 금지는 안전 방향이므로 턴 범위여도 재개 직후 한 턴 동안 유지한다.
@@ -658,10 +728,13 @@ export class ContextualPermissions {
         if (event.message && typeof event.message.id === 'string' && typeof event.message.text === 'string') {
           this.messages.push(event.message);
           if (this.messages.length > KEEP_MESSAGES) this.messages.shift();
+          if (event.message.deferred === true) this.queueDeferred(event.message, '');
         }
         return;
       case 'interpretation':
-        if (event.record && typeof event.record.messageId === 'string') { this.interpretations.push(event.record); if (this.interpretations.length > KEEP_MESSAGES) this.interpretations.shift(); }
+        if (event.record && typeof event.record.messageId === 'string') {
+          this.deferred = this.deferred.filter(item => item.message.id !== event.record.messageId);
+          this.interpretations.push(event.record); if (this.interpretations.length > KEEP_MESSAGES) this.interpretations.shift(); }
         return;
       case 'turn': if (Number.isSafeInteger(event.turn) && event.turn > this.turn) this.turn = event.turn; return;
       case 'assistant': if (typeof event.text === 'string') this.lastAssistant = event.text.slice(-4000); return;
@@ -709,35 +782,79 @@ export class ContextualPermissions {
    * 사용자가 직접 입력한 메시지를 해석해 권한을 갱신한다. 결정은 이 작업이 끝날 때까지 기다린다.
    * assistantText는 "응" 같은 짧은 동의가 무엇을 가리키는지 해석하는 데만 쓰며 권한의 근거가 아니다.
    */
-  observeUserMessage(text: string, o: { source: 'prompt' | 'steer'; assistantText?: string }): Promise<void> {
-    const work = this.interpretMessage(text, o).catch(error => {
-      this.suspended = { reason: `권한 해석 실패: ${(error as Error).message}`, untilTurnEnd: false };
-      this.notice(`권한 해석에 실패해 자동 승인을 멈췄어요. 다음 요청이 해석될 때까지 작업마다 확인해요. (${(error as Error).message})`);
+  observeUserMessage(text: string, o: { source: 'prompt' | 'steer'; assistantText?: string; interpret?: boolean }): Promise<void> {
+    // 메시지 기록과 턴 증가는 동기적으로 한다. 이후 판정은 이 해석이 끝날 때까지 기다린다.
+    const message = this.recordMessage(text, o.source, o.interpret === false);
+    const assistantText = this.clean(o.assistantText ?? this.lastAssistant).slice(-4000);
+    if (o.interpret === false) {
+      // auto가 아닐 때는 모델을 호출하지 않고 미뤄 둔다. auto로 돌아오면 이 메시지의 철회·금지부터 반영한다.
+      this.queueDeferred(message, assistantText);
+      return Promise.resolve();
+    }
+    return this.enqueue([...this.takeDeferred(), { message, assistantText }]);
+  }
+
+  private queueDeferred(message: MessageRecord, assistantText: string): void {
+    this.deferred.push({ message, assistantText });
+    if (this.deferred.length > KEEP_MESSAGES) { this.deferred.shift(); this.deferredOverflow = true; }
+  }
+
+  private takeDeferred(): { message: MessageRecord; assistantText: string }[] {
+    return this.deferred.splice(0);
+  }
+
+  /** 해석을 순서대로 실행한다. 실패하면 다음 해석이 성공할 때까지 자동 승인을 멈춘다. */
+  private enqueue(items: { message: MessageRecord; assistantText: string }[]): Promise<void> {
+    const overflow = this.deferredOverflow;
+    this.deferredOverflow = false;
+    const work = this.chain.then(async () => {
+      for (const item of items) {
+        try {
+          await this.interpretMessage(item.message, item.assistantText);
+        } catch (error) {
+          this.suspended = { reason: `권한 해석 실패: ${(error as Error).message}`, untilTurnEnd: false };
+          this.notice(`권한 해석에 실패해 자동 승인을 멈췄어요. 다음 요청이 해석될 때까지 작업마다 확인해요. (${(error as Error).message})`);
+        }
+      }
+      if (overflow) {
+        this.suspended = { reason: 'auto가 아닐 때 받은 메시지가 많아 일부를 해석하지 못했어요', untilTurnEnd: true };
+        this.notice('auto가 아닐 때 받은 메시지 일부를 해석하지 못해 이번 턴의 작업은 하나씩 확인해요.');
+      }
     });
+    this.chain = work;
     this.pending.add(work);
     void work.finally(() => this.pending.delete(work));
     return work;
   }
 
-  private async interpretMessage(rawText: string, o: { source: 'prompt' | 'steer'; assistantText?: string }): Promise<void> {
+  private recordMessage(rawText: string, source: 'prompt' | 'steer', deferred: boolean): MessageRecord {
     const text = this.clean(rawText).slice(0, 8000);
-    if (o.source === 'prompt') { this.turn++; this.write({ t: 'turn', turn: this.turn }); this.expireTurnScoped(true); }
-    if (this.suspended?.untilTurnEnd === false) { /* 실패로 멈춘 상태는 다음 성공 해석에서 해제 */ }
-    const message: MessageRecord = { id: newId('m'), at: this.iso(), turn: this.turn, source: o.source, text: clip(text, 2000) };
+    if (source === 'prompt') { this.turn++; this.expireTurnScoped(true); }
+    const message: MessageRecord = { id: newId('m'), at: this.iso(), turn: this.turn, source, text: clip(text, 2000), ...(deferred ? { deferred: true } : {}) };
     this.messages.push(message);
     if (this.messages.length > KEEP_MESSAGES) this.messages.shift();
-    this.write({ t: 'message', message });
-    const assistantText = this.clean(o.assistantText ?? this.lastAssistant).slice(-4000);
+    // 미룬 메시지는 철회할 대상(활성 허용)이 있을 때만 디스크에 남긴다. auto를 쓰지 않는 세션에 기록 파일을 만들지 않기 위해서다.
+    if (!deferred || this.active().length || this.activeProhibitions().length) {
+      if (source === 'prompt') this.write({ t: 'turn', turn: this.turn });
+      this.write({ t: 'message', message });
+    }
+    return message;
+  }
+
+  private async interpretMessage(message: MessageRecord, assistantText: string): Promise<void> {
+    const text = message.text;
     this.expireByTime();
     if (!this.interpreter) throw new Error('권한 해석기가 연결되지 않았어요');
+    const index = this.messages.indexOf(message);
+    const recent = (index >= 0 ? this.messages.slice(Math.max(0, index - 5), index) : this.messages.slice(-5)).map(item => item.text);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.interpretTimeoutMs);
     let result: InterpretResult;
     try {
       result = await this.interpreter.interpret({
         message: text,
-        source: o.source,
-        recentUserMessages: this.messages.slice(-6, -1).map(item => item.text),
+        source: message.source,
+        recentUserMessages: recent,
         assistantText: assistantText || undefined,
         activeGrants: this.active().map(grant => ({ id: grant.id, summary: summarizeGrant(grant) })),
         prohibitions: this.activeProhibitions().map(item => ({ id: item.id, summary: summarizeProhibition(item) })),
@@ -812,17 +929,18 @@ export class ContextualPermissions {
     for (const item of output.grants) {
       const label = `허용 ${item.actions.join(',')}`;
       if (!quoted(item.evidence, userText)) { reject(label, '근거 문장이 사용자 메시지에 없음'); continue; }
+      if (item.basis === 'explicit' && !substantial(item.evidence, 4)) { reject(label, '근거 문구가 너무 짧아 허용 의사를 확인할 수 없음'); continue; }
       if (isStopPhrase(item.evidence) && !/해도|괜찮|허용|진행|allow|go ahead|okay|ok\b|fine|sure/i.test(item.evidence)) { reject(label, '근거 문장이 금지·철회 표현으로 보임'); continue; }
       let actions = [...new Set(item.actions)].filter(kind => GRANTABLE.has(kind));
       if (item.basis === 'affirmation') {
-        if (!assistantText || !item.refers_to || !quoted(item.refers_to, assistantText)) { reject(label, '짧은 동의가 가리키는 직전 제안을 확인하지 못함'); continue; }
+        if (!assistantText || !item.refers_to || !substantial(item.refers_to, 6) || !quoted(item.refers_to, assistantText)) { reject(label, '짧은 동의가 가리키는 직전 제안을 확인하지 못함'); continue; }
         const dropped = actions.filter(kind => HIGH_RISK_ACTIONS.has(kind));
         if (dropped.length) reject(`${dropped.join(',')} (동의만으로 허용 불가)`, '고위험 행위는 사용자가 직접 언급해야 함');
         actions = actions.filter(kind => !HIGH_RISK_ACTIONS.has(kind));
       } else {
         for (const kind of actions.filter(kind => HIGH_RISK_ACTIONS.has(kind))) {
           const evidence = item.action_evidence?.[kind];
-          const ok = !!evidence && quoted(evidence, userText) && HIGH_RISK_WORDS[kind]!.test(evidence) && !(isStopPhrase(evidence) && !/해도|괜찮|허용|allow|ok/i.test(evidence));
+          const ok = !!evidence && substantial(evidence, 2) && quoted(evidence, userText) && HIGH_RISK_WORDS[kind]!.test(evidence) && !(isStopPhrase(evidence) && !/해도|괜찮|허용|allow|ok/i.test(evidence));
           if (!ok) { reject(`${kind}`, '고위험 행위를 가리키는 사용자 문장을 확인하지 못함'); actions = actions.filter(value => value !== kind); }
         }
       }
@@ -851,8 +969,6 @@ export class ContextualPermissions {
     if (isStopPhrase(userText) && !revokedAny && !prohibitedAny && !output.lift_prohibitions.length) {
       suspended = '철회·금지 표현을 감지했지만 해석에 반영되지 않음';
       this.suspended = { reason: suspended, untilTurnEnd: true };
-    } else if (output.ambiguous && !accepted.length) {
-      this.suspended = undefined;
     } else if (this.suspended && !this.suspended.untilTurnEnd) {
       this.suspended = undefined;
     }
@@ -907,7 +1023,13 @@ export class ContextualPermissions {
   // ── 판정 ──
 
   /** 최종 집행. 해석이 진행 중이면 끝날 때까지 기다린다(철회가 즉시 반영되도록). */
+  /** 미뤄 둔 메시지를 해석 대기열에 넣는다(auto로 전환된 뒤 첫 판정 전에 호출). */
+  catchUp(): void {
+    if (this.deferred.length) void this.enqueue(this.takeDeferred());
+  }
+
   async decide(request: ToolRequest): Promise<Decision> {
+    this.catchUp();
     if (this.pending.size) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timedOut = await Promise.race([
@@ -978,6 +1100,11 @@ export class ContextualPermissions {
     return action.paths.map(item => (item === undefined ? undefined : relativeToRoot(item, this.cwd) ?? null));
   }
 
+  /** 링크를 풀지 않은 표기 경로. 금지는 실제 경로·표기 경로 중 하나라도, 허용은 둘 다 맞아야 한다(심볼릭 링크 우회 방지). */
+  private lexicalPaths(action: RequestedAction): (string | null | undefined)[] {
+    return action.paths.map(item => (item === undefined ? undefined : lexicalRel(item, this.cwd)));
+  }
+
   private tokensMatch(prefixes: string[], action: RequestedAction): boolean {
     if (!action.tokens) return false;
     return prefixes.some(prefix => {
@@ -998,7 +1125,9 @@ export class ContextualPermissions {
     if (grant.paths.length && (action.kind === 'edit' || action.kind === 'delete' || !action.tokens)) {
       const rels = this.relPaths(action);
       if (!rels.length) return action.kind !== 'delete';
-      return rels.every(rel => typeof rel === 'string' && grant.paths.some(pattern => pathMatches(pattern, rel)));
+      const lexical = this.lexicalPaths(action);
+      return rels.every((rel, i) => typeof rel === 'string' && grant.paths.some(pattern => pathMatches(pattern, rel)) &&
+        (typeof lexical[i] !== 'string' || grant.paths.some(pattern => pathMatches(pattern, lexical[i] as string))));
     }
     if (action.kind === 'edit' || action.kind === 'delete') return this.relPaths(action).every(rel => typeof rel === 'string');
     return true;
@@ -1012,8 +1141,11 @@ export class ContextualPermissions {
     const rels = this.relPaths(action);
     if (!rels.length) return action.tokens ? 'unknown' : 'no';
     let unknown = false;
-    for (const rel of rels) {
+    const lexical = this.lexicalPaths(action);
+    for (const [i, rel] of rels.entries()) {
       if (rel === undefined) { unknown = true; continue; }
+      const alt = lexical[i];
+      if (typeof alt === 'string' && p.paths.some(pattern => pathMatches(pattern, alt))) return 'yes';
       if (rel === null) continue;
       if (p.paths.some(pattern => pathMatches(pattern, rel))) return 'yes';
     }
@@ -1059,7 +1191,8 @@ export class ContextualPermissions {
     };
     if (isFile) {
       const rel = decision.record.actions.map(item => relativeToRoot(item.detail, this.cwd));
-      if (rel.some(value => value === undefined)) return undefined;
+      // 파일 이름의 * ? 는 범위 패턴으로 해석되므로 그런 파일은 세션 허용을 만들지 않는다.
+      if (rel.some(value => value === undefined || /[*?]/.test(value))) return undefined;
       grant.paths = rel as string[];
     } else {
       const commands = actions.map(item => normalizeCommand(item.detail)).filter((value): value is string => !!value);

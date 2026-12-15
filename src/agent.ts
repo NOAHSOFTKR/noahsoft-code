@@ -289,9 +289,10 @@ export class AgentSession {
     this.canSteer = !this.o.reviewOnly && !text.trimStart().startsWith('/');
     this.lastText = '';
     const id=randomUUID();
-    // auto 모드: 사용자가 직접 입력한 요청만 권한 해석에 보낸다. 도구 판정은 해석이 끝날 때까지 기다린다.
-    if (!this.o.reviewOnly && this.o.permState.mode === 'auto' && !text.trimStart().startsWith('/')) {
-      void this.o.permState.contextual?.observeUserMessage(text, { source: 'prompt' });
+    // 사용자가 직접 입력한 요청만 권한 해석에 보낸다. 도구 판정은 해석이 끝날 때까지 기다린다.
+    // auto가 아니면 모델을 호출하지 않고 기록만 해 두었다가 auto로 돌아올 때 해석한다(그 사이의 철회·금지를 놓치지 않도록).
+    if (!this.o.reviewOnly && !text.trimStart().startsWith('/')) {
+      void this.o.permState.contextual?.observeUserMessage(text, { source: 'prompt', interpret: this.o.permState.mode === 'auto' });
     }
     const done = new Promise<TurnOutcome>((resolve) => (this.pending = { id, resolve }));
     this.spinner.start('응답 대기 중… (Ctrl+C 중단)');
@@ -344,7 +345,7 @@ export class AgentSession {
     }
     this.steerIds.set(id, onReceipt);
     onReceipt?.(id, 'pending');
-    if (this.o.permState.mode === 'auto') void this.o.permState.contextual?.observeUserMessage(value, { source: 'steer', assistantText: this.lastText || undefined });
+    if (!this.o.reviewOnly) void this.o.permState.contextual?.observeUserMessage(value, { source: 'steer', assistantText: this.lastText || undefined, interpret: this.o.permState.mode === 'auto' });
     return true;
   }
 

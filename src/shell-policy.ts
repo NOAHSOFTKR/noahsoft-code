@@ -13,7 +13,8 @@ import path from 'node:path';
 export type ShellRisk = 'safe' | 'review' | 'dangerous';
 /** 분석 중 확인한 실제 실행 프로그램과 정적 인자. dynamic 인자는 null. wrapper는 뒤 프로그램을 실행하는 래퍼·셸 실행기. */
 export interface ShellInvocation { name: string; args: (string | null)[]; wrapper: boolean }
-export interface ShellVerdict { risk: ShellRisk; reasons: string[]; invocations?: ShellInvocation[] }
+/** writes: 출력 리디렉션 대상(정적으로 알 수 없으면 null). /dev/null 같은 무해한 대상은 제외 */
+export interface ShellVerdict { risk: ShellRisk; reasons: string[]; invocations?: ShellInvocation[]; writes?: (string | null)[] }
 export interface ShellContext { cwd: string; allows: (target: string) => boolean; protectedDirs?: string[] }
 type Dialect = 'sh' | 'ps';
 
@@ -26,6 +27,7 @@ class Verdict {
   risk: ShellRisk = 'safe';
   private seen = new Set<string>();
   readonly invocations: ShellInvocation[] = [];
+  readonly writes: (string | null)[] = [];
   add(risk: ShellRisk, reason: string) {
     if (RANK[risk] > RANK[this.risk]) this.risk = risk;
     this.seen.add(reason);
@@ -277,6 +279,7 @@ function classifyGit(args: Word[], verdict: Verdict, ctx: ShellContext) {
 function classify(command: Command, dialect: Dialect, verdict: Verdict, ctx: ShellContext, depth: number): string | undefined {
   for (const target of command.redirects) {
     if (HARMLESS_TARGETS.test(target.text)) continue;
+    if (verdict.writes.length < 64) verdict.writes.push(target.dynamic ? null : target.text);
     if (RAW_DEVICE.test(target.text)) { verdict.add('dangerous', '디스크 장치에 직접 쓰기'); continue; }
     const state = pathState(target, ctx);
     if (target.dynamic || state === 'unknown') verdict.add('review', '출력 대상 경로를 정적으로 알 수 없음');
@@ -445,5 +448,5 @@ export function analyzeShell(command: string, tool: 'Bash' | 'PowerShell', ctx: 
   } catch {
     verdict.add('review', '명령을 분석하지 못함');
   }
-  return { risk: verdict.risk, reasons: verdict.reasons, invocations: verdict.invocations };
+  return { risk: verdict.risk, reasons: verdict.reasons, invocations: verdict.invocations, writes: verdict.writes };
 }

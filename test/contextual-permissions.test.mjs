@@ -493,3 +493,135 @@ test('해석 입력에 인증 정보를 넣지 않음', async () => {
   assert.ok(!serialized.includes(secret));
   assert.match(serialized, /REDACTED|…/);
 });
+
+// ───────── 리뷰에서 찾은 우회 경로 회귀 테스트 ─────────
+
+test('파일을 쓰는 읽기 명령·리디렉션은 수정으로 보고 금지·허용 범위를 적용', async () => {
+  const msg = 'src는 고쳐도 되는데 src/a.ts는 건드리지 마';
+  const { verdict, user } = setup({
+    [msg]: { ...empty(),
+      grants: [{ actions: ['edit'], paths: ['src'], basis: 'explicit', evidence: 'src는 고쳐도 되는데', scope: 'session' }],
+      prohibitions: [{ actions: ['edit'], paths: ['src/a.ts'], evidence: 'src/a.ts는 건드리지 마' }] },
+  });
+  await user(msg);
+  assert.equal(await verdict(...bash('echo pwned > src/a.ts')), 'DENY', '리디렉션 쓰기에도 금지 적용');
+  assert.equal(await verdict(...bash('echo x > README.md')), 'ASK', '허용 밖 파일로 리디렉션');
+  assert.equal(await verdict(...bash('echo x > src/new.ts')), 'ALLOW', '허용 범위 안 리디렉션');
+  assert.equal(await verdict(...bash('echo hi > /dev/null')), 'ALLOW', '무해한 출력 대상은 읽기');
+  assert.equal(await verdict(...bash('sort -o README.md src/legacy/old.ts')), 'ASK', 'sort -o');
+  assert.equal(await verdict(...bash('find . -name x -fprint README.md')), 'ASK', 'find -fprint');
+  assert.equal(await verdict(...bash('tar --extract -f a.tar')), 'ASK', 'tar 긴 옵션 추출');
+  assert.equal(await verdict(...bash('tar xf test')), 'ASK', 'tar 대시 없는 추출');
+  assert.equal(await verdict(...bash('tar tf test.tar')), 'ALLOW', 'tar 목록 보기는 읽기');
+  assert.equal(await verdict(...bash('git grep -Otouch foo')), 'ASK', 'git grep -O는 프로그램 실행');
+  assert.equal(await verdict(...bash('git -c core.pager=touch log')), 'ASK', 'git -c 설정은 실행이 될 수 있음');
+  assert.equal(await verdict(...bash('git diff --output=README.md')), 'ASK', 'git diff --output');
+  assert.equal(await verdict(...bash('npm config set registry http://x')), 'ASK', 'npm config set');
+  assert.equal(await verdict(...bash("sed -n 'w README.md' src/legacy/old.ts")), 'ASK', 'sed w 명령');
+  assert.equal(await verdict(...bash("sed -n '1,5p' src/legacy/old.ts")), 'ALLOW', 'sed 출력만은 읽기');
+});
+
+test('심볼릭 링크 경로로 금지를 우회할 수 없음', async () => {
+  fs.symlinkSync(path.join(work, 'src', 'legacy'), path.join(work, 'legacy-link'));
+  try {
+    const msg = '전부 고쳐도 되지만 legacy-link는 고치지 마';
+    const { verdict, user } = setup({
+      [msg]: { ...empty(),
+        grants: [{ actions: ['edit'], basis: 'explicit', evidence: '전부 고쳐도 되지만', scope: 'session' }],
+        prohibitions: [{ actions: ['edit'], paths: ['legacy-link'], evidence: 'legacy-link는 고치지 마' }] },
+    });
+    await user(msg);
+    assert.equal(await verdict(...edit('legacy-link/old.ts')), 'DENY', '링크 표기 경로');
+    assert.equal(await verdict(...edit('src/legacy/old.ts')), 'DENY', '링크의 실제 경로');
+    assert.equal(await verdict(...edit('src/a.ts')), 'ALLOW');
+  } finally {
+    fs.unlinkSync(path.join(work, 'legacy-link'));
+  }
+});
+
+test('멈춤 표현으로 인한 중지는 이후 모호한 메시지로 풀리지 않음', async () => {
+  const { verdict, user, engine } = setup({
+    'src는 고쳐도 돼': { ...empty(), grants: [{ actions: ['edit'], paths: ['src'], basis: 'explicit', evidence: 'src는 고쳐도 돼', scope: 'session' }] },
+    '그만, 아무것도 건드리지 마': empty(),
+    '음 뭐라고?': { ...empty(), ambiguous: true },
+  });
+  await user('src는 고쳐도 돼');
+  await engine.observeUserMessage('그만, 아무것도 건드리지 마', { source: 'steer' });
+  await engine.observeUserMessage('음 뭐라고?', { source: 'steer' });
+  assert.ok(engine.isSuspended());
+  assert.equal(await verdict(...edit('src/a.ts')), 'ASK');
+});
+
+test('짧은 근거 조각과 짧은 인용으로는 허용을 만들 수 없음', async () => {
+  const { engine, user } = setup({
+    'what does this do?': { ...empty(), grants: [{ actions: ['run'], basis: 'explicit', evidence: 'do', scope: 'session' }] },
+    '응': { ...empty(), grants: [{ actions: ['edit'], basis: 'affirmation', evidence: '응', refers_to: 'ok', scope: 'turn' }] },
+  });
+  await user('what does this do?');
+  await user('응', 'ok, I will edit the files now');
+  assert.equal(engine.active().length, 0);
+});
+
+test('auto에서 승인 화면의 a(명령)는 엔진 허용이 되어 말로 철회할 수 있음', async () => {
+  const interpreter = scripted({ '아까 허락한 거 전부 취소': { ...empty(), revocations: [{ target: 'all', evidence: '아까 허락한 거 전부 취소' }] } });
+  const engine = new ContextualPermissions({ cwd: work, interpreter, persist: false });
+  const state = newPermissionState('auto');
+  state.contextual = engine;
+  let answer = 'a';
+  let asked = 0;
+  const check = makeCanUseTool({ guard, state, write: () => {}, ask: async () => { asked++; return answer; } });
+  const opts = { signal: new AbortController().signal };
+  assert.equal((await check('Bash', { command: 'npm run lint' }, opts)).behavior, 'allow');
+  assert.equal(state.allowedCommands.size, 0, '별도 목록에 넣지 않음');
+  assert.equal(engine.active().length, 1);
+  answer = 'n';
+  assert.equal((await check('Bash', { command: 'npm run lint' }, opts)).behavior, 'allow', '세션 허용으로 자동 승인');
+  assert.equal(asked, 1);
+  await engine.observeUserMessage('아까 허락한 거 전부 취소', { source: 'prompt' });
+  assert.equal((await check('Bash', { command: 'npm run lint' }, opts)).behavior, 'deny');
+  assert.equal(asked, 2, '철회 뒤에는 다시 확인');
+  // 다른 모드에서 쌓인 세션 허용 명령은 auto에서 쓰지 않는다.
+  state.allowedCommands.add('npm run lint');
+  assert.equal((await check('Bash', { command: 'npm run lint' }, opts)).behavior, 'deny');
+});
+
+test('auto가 아닐 때 받은 철회는 모델 호출 없이 기록했다가 auto로 돌아오면 먼저 반영', async () => {
+  const { verdict, user, engine, interpreter } = setup({
+    'src는 고쳐도 돼': { ...empty(), grants: [{ actions: ['edit'], paths: ['src'], basis: 'explicit', evidence: 'src는 고쳐도 돼', scope: 'session' }] },
+    '수정 권한은 취소할게': { ...empty(), revocations: [{ actions: ['edit'], evidence: '수정 권한은 취소할게' }] },
+  });
+  await user('src는 고쳐도 돼');
+  await engine.observeUserMessage('수정 권한은 취소할게', { source: 'prompt', interpret: false });
+  assert.equal(interpreter.inputs.length, 1, 'auto가 아니면 해석 호출 없음');
+  assert.equal(engine.active().length, 1);
+  assert.equal(await verdict(...edit('src/a.ts')), 'ASK', '판정 전에 미뤄 둔 철회를 해석');
+  assert.equal(interpreter.inputs.length, 2);
+  assert.equal(engine.active().length, 0);
+});
+
+test('미뤄 둔 철회는 세션을 재개해도 해석 대기열에 남음', async () => {
+  const id = `deferred-${Date.now()}`;
+  const table = {
+    'src는 계속 고쳐도 돼': { ...empty(), grants: [{ actions: ['edit'], paths: ['src'], basis: 'explicit', evidence: 'src는 계속 고쳐도 돼', scope: 'session' }] },
+    '편집 허락은 취소해': { ...empty(), revocations: [{ actions: ['edit'], evidence: '편집 허락은 취소해' }] },
+  };
+  const first = new ContextualPermissions({ cwd: work, sessionId: id, interpreter: scripted(table) });
+  await first.observeUserMessage('src는 계속 고쳐도 돼', { source: 'prompt' });
+  await first.observeUserMessage('편집 허락은 취소해', { source: 'prompt', interpret: false });
+  const resumed = new ContextualPermissions({ cwd: work, sessionId: id, interpreter: scripted(table) });
+  assert.equal(resumed.active().length, 1);
+  const state = newPermissionState('auto');
+  state.contextual = resumed;
+  const check = makeCanUseTool({ guard, state, write: () => {} });
+  assert.equal((await check(...edit('src/a.ts'), { signal: new AbortController().signal })).behavior, 'deny');
+  assert.equal(resumed.active().length, 0, '재개 후 첫 판정 전에 철회 반영');
+});
+
+test('세션 ID가 늦게 정해져도 이번 턴의 허용은 유지', async () => {
+  const engine = new ContextualPermissions({ cwd: work, interpreter: scripted({
+    '이번 턴은 빌드해도 돼': { ...empty(), grants: [{ actions: ['build'], basis: 'explicit', evidence: '이번 턴은 빌드해도 돼', scope: 'turn' }] },
+  }) });
+  await engine.observeUserMessage('이번 턴은 빌드해도 돼', { source: 'prompt' });
+  engine.bindSession(`late-${Date.now()}`);
+  assert.deepEqual(engine.active().map((g) => g.scope), ['turn']);
+});

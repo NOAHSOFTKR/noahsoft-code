@@ -247,6 +247,8 @@ export function pathGuardHook(guard: PathGuard, state?: PermissionState): HookCa
     }
     const mutating = SHELL_TOOLS.has(input.tool_name) || WRITE_TOOLS.has(input.tool_name);
     if (!mutating && state?.mode === 'auto' && state.contextual) {
+      state.contextual.catchUp();
+      await state.contextual.settled();
       const prohibition = state.contextual.readProhibition(targets);
       if (prohibition) {
         return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `CVP CLI: 사용자가 금지한 범위입니다(${prohibition.id}: “${prohibition.evidence.slice(0, 80)}”). 다른 방법을 찾거나 사용자에게 확인하세요.` } };
@@ -406,7 +408,8 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
     }
     if (isWrite && !sensitive && (mode === 'acceptEdits' || mode === 'bypass')) return { behavior: 'allow', updatedInput: input };
     if (isShell && shell.risk === 'safe' && mode === 'bypass') return { behavior: 'allow', updatedInput: input };
-    if (isShell && !dangerous && deps.state.allowedCommands.has(command)) {
+    // auto에서는 세션 허용 명령도 엔진의 허용(철회·중지 대상)으로만 다룬다. 다른 모드에서 쌓인 목록은 쓰지 않는다.
+    if (isShell && !dangerous && !engine && deps.state.allowedCommands.has(command)) {
       return { behavior: 'allow', updatedInput: input };
     }
     if (!isShell && !isWrite) {
@@ -443,7 +446,7 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
         (isShell ? chalk.dim('  ※ 셸 명령은 작업 디렉터리 격리가 적용되지 않습니다(샌드박스 비활성 시).\n') : ''),
     );
     const autoFile = !!contextual && isWrite && !dangerous && !sensitive;
-    const always = dangerous || sensitive ? '' : isShell ? ' / a=이 명령 세션 동안 허용' : autoFile ? ' / a=이 파일 세션 동안 허용' : isWrite && deps.allowModeChange !== false && !fromSubagent && mode !== 'auto' ? ' / a=편집 자동승인 모드로 전환' : '';
+    const always = dangerous || sensitive || (contextual && isShell && shell.risk !== 'safe') ? '' : isShell ? ' / a=이 명령 세션 동안 허용' : autoFile ? ' / a=이 파일 세션 동안 허용' : isWrite && deps.allowModeChange !== false && !fromSubagent && mode !== 'auto' ? ' / a=편집 자동승인 모드로 전환' : '';
     const question = chalk.bold(`  허용할까요? [y=허용 / n=거부${always}] `);
     for (;;) {
       if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
@@ -456,7 +459,10 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
       if (ans === 'y' || ans === 'yes') { if (contextual) engine?.recordAnswer(contextual.id, 'allowed', 'terminal'); return { behavior: 'allow', updatedInput: input }; }
       if (ans === 'a' && always) {
         if (contextual) engine?.recordAnswer(contextual.id, 'allowed', 'terminal');
-        if (isShell) deps.state.allowedCommands.add(command);
+        if (isShell && contextual) {
+          const grant = engine?.grantFromPrompt(contextual, 'terminal');
+          write(chalk.dim(grant ? `  ⎿ 세션 허용 추가 ${grant.id}\n` : '  ⎿ 이 명령은 세션 허용으로 만들 수 없어 이번 한 번만 허용해요.\n'));
+        } else if (isShell) deps.state.allowedCommands.add(command);
         else if (autoFile) {
           const grant = engine?.grantFromPrompt(contextual!, 'terminal');
           if (grant) write(chalk.dim(`  ⎿ 세션 허용 추가 ${grant.id}\n`));
