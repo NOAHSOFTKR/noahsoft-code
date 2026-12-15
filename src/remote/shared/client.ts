@@ -138,6 +138,13 @@ export interface RemoteClientOptions {
   onHello?: (info: HostInfoView) => void;
   /** Called when a subscription could not be continued exactly (events missed). */
   onGap?: (sessionId: string) => void;
+  /**
+   * NS Account token refresh point for devices. Called once when the relay refuses the stored
+   * account token on reconnect; return a new token to retry, or undefined to require a new sign-in.
+   */
+  refreshToken?: (current: string) => Promise<string | undefined>;
+  /** Called after refreshToken produced a token that the client will use from now on (persist it). */
+  onTokenRefreshed?: (token: string) => void | Promise<void>;
   reconnect?: boolean;
   requestTimeoutMs?: number;
 }
@@ -150,6 +157,8 @@ export class RemoteClient {
   private closed = false;
   private retry = 0;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private tokenRefreshTried = false;
+  private refreshing = false;
   state: ClientState = 'connecting';
   info?: HostInfoView;
 
@@ -198,6 +207,7 @@ export class RemoteClient {
     relay.ws.onclose = (ev) => this.onClose(ev.code, ev.reason);
     const hello = await this.call<HostInfoView & { protocol: number }>('hello', { protocol: PROTOCOL_VERSION, minProtocol: PROTOCOL_MIN_VERSION, client: this.o.clientName }, randomId());
     this.retry = 0;
+    this.tokenRefreshTried = false;
     this.info = hello;
     this.setState('online');
     this.o.onHello?.(hello);
@@ -224,17 +234,32 @@ export class RemoteClient {
   }
 
   private scheduleReconnect() {
-    if (this.closed || this.o.reconnect === false || this.retryTimer) return;
+    if (this.closed || this.o.reconnect === false || this.retryTimer || this.refreshing) return;
     const delay = Math.min(30_000, 500 * 2 ** Math.min(this.retry++, 6)) * (0.75 + Math.random() * 0.5);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       this.open().catch((e: RemoteClientError) => {
         if (['device_unknown', 'device_auth', 'unknown_device', 'forbidden'].includes(e.code)) { this.closed = true; this.setState('revoked', e.message); return; }
         // An expired or rejected account token needs a new sign-in, not endless retries.
-        if (e.code === 'unauthorized') { this.closed = true; this.setState('failed', '계정 인증이 만료되었거나 거부되었습니다. 다시 로그인하세요.'); return; }
+        if (e.code === 'unauthorized') { void this.refreshAfterRefusal(); return; }
         this.scheduleReconnect();
       });
     }, delay);
+  }
+
+  private async refreshAfterRefusal() {
+    const fail = () => { this.closed = true; this.setState('failed', '계정 인증이 만료되었거나 거부되었습니다. 다시 로그인하세요.'); };
+    if (!this.o.refreshToken || this.tokenRefreshTried) return fail();
+    this.tokenRefreshTried = true;
+    this.refreshing = true;
+    let token: string | undefined;
+    try { token = (await this.o.refreshToken(this.o.creds.token))?.trim(); } catch { token = undefined; }
+    finally { this.refreshing = false; }
+    if (this.closed) return;
+    if (!token || token === this.o.creds.token || token.length > 16_384 || /[\s\x00-\x1f\x7f]/.test(token)) return fail();
+    this.o.creds = { ...this.o.creds, token };
+    try { await this.o.onTokenRefreshed?.(token); } catch { /* persisting is best effort; the client keeps the new token */ }
+    this.scheduleReconnect();
   }
 
   /** Forces a reconnect now (e.g. after the app returns to the foreground). */

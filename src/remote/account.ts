@@ -5,6 +5,8 @@
 //   - DevAccountAuth: HMAC-signed development tokens. Refuses to run in production.
 //   - NsAccountVerifier: production entry point. Delegates to an operator-supplied adapter
 //     module that implements the real NS Account verification. Without it the relay does not start.
+// On the host side, NsAccountTokenProvider is the matching point for obtaining and refreshing the
+// host's NS Account token through an operator-supplied provider module.
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -29,6 +31,8 @@ export interface AccountVerifier {
 export interface AccountTokenSource {
   readonly kind: 'dev' | 'ns-account';
   getToken(): Promise<string>;
+  /** Drops a cached token after the relay refused it, so the next getToken() fetches a new one. */
+  invalidate?(): void;
 }
 
 export class AccountAuthError extends Error {}
@@ -134,14 +138,92 @@ export class NsAccountVerifier implements AccountVerifier {
   }
 }
 
+const MAX_TOKEN_LENGTH = 16_384;
+const ProviderResult = z.union([
+  z.string(),
+  z.strictObject({ token: z.string(), expiresAt: z.number().finite().optional() }),
+]);
+
+export interface NsAccountTokenProviderOptions {
+  /** Fetch a new token this long before the cached one expires. Default 60s. */
+  refreshSkewMs?: number;
+  /** Upper bound for one provider call. Default 30s. */
+  timeoutMs?: number;
+}
+
+/**
+ * Host-side NS Account token refresh point. The provider module (absolute path in
+ * CVP_NS_ACCOUNT_TOKEN_PROVIDER) must export
+ * `getAccountToken(): Promise<string | { token: string; expiresAt?: number }>` and implement the real
+ * NS Account issuance/refresh. Tokens are cached until shortly before `expiresAt`; a token without
+ * `expiresAt` is reused until the relay refuses it (invalidate()). Concurrent callers share one call.
+ */
+export class NsAccountTokenProvider implements AccountTokenSource {
+  readonly kind = 'ns-account' as const;
+  private cached?: { token: string; expiresAt?: number };
+  private inflight?: Promise<string>;
+
+  constructor(private readonly provider: () => Promise<unknown>, private readonly options: NsAccountTokenProviderOptions = {}) {}
+
+  static async load(providerPath: string, options: NsAccountTokenProviderOptions = {}): Promise<NsAccountTokenProvider> {
+    if (!path.isAbsolute(providerPath)) throw new Error('CVP_NS_ACCOUNT_TOKEN_PROVIDER에는 절대 경로가 필요합니다.');
+    const mod = await import(pathToFileURL(providerPath).href) as { getAccountToken?: unknown };
+    if (typeof mod.getAccountToken !== 'function') throw new Error('NS Account 토큰 공급 모듈이 getAccountToken()을 내보내지 않습니다.');
+    return new NsAccountTokenProvider(mod.getAccountToken as () => Promise<unknown>, options);
+  }
+
+  /** Expiry of the cached token, if the provider reported one. */
+  get expiresAt(): number | undefined { return this.cached?.expiresAt; }
+
+  invalidate(): void { this.cached = undefined; }
+
+  async getToken(): Promise<string> {
+    const c = this.cached;
+    if (c && (c.expiresAt === undefined || c.expiresAt - (this.options.refreshSkewMs ?? 60_000) > Date.now())) return c.token;
+    this.inflight ??= this.fetch().finally(() => { this.inflight = undefined; });
+    return this.inflight;
+  }
+
+  private async fetch(): Promise<string> {
+    let timer: NodeJS.Timeout | undefined;
+    let result: unknown;
+    try {
+      result = await Promise.race([
+        this.provider(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), this.options.timeoutMs ?? 30_000); timer.unref(); }),
+      ]);
+    } catch {
+      // The provider's own message may carry credentials or endpoints; keep it out of logs and status.
+      throw new AccountAuthError('NS Account 토큰 공급 모듈에서 토큰을 받지 못했습니다.');
+    } finally { clearTimeout(timer); }
+    const parsed = ProviderResult.safeParse(result);
+    if (!parsed.success) throw new AccountAuthError('NS Account 토큰 공급 결과가 올바르지 않습니다.');
+    const value = typeof parsed.data === 'string' ? { token: parsed.data } : parsed.data;
+    const token = value.token.trim();
+    if (!token || token.length > MAX_TOKEN_LENGTH || /[\s\x00-\x1f\x7f]/.test(token)) throw new AccountAuthError('NS Account 토큰 형식이 올바르지 않습니다.');
+    if (token.startsWith(DEV_PREFIX)) throw new AccountAuthError('NS Account 토큰 공급 모듈이 개발용 토큰을 반환했습니다.');
+    if (value.expiresAt !== undefined && value.expiresAt <= Date.now()) throw new AccountAuthError('NS Account 토큰 공급 모듈이 이미 만료된 토큰을 반환했습니다.');
+    this.cached = { token, expiresAt: value.expiresAt };
+    return token;
+  }
+}
+
 export async function createRelayVerifier(env: NodeJS.ProcessEnv = process.env): Promise<AccountVerifier> {
   if (relayEnvironment(env) === 'development') return new DevAccountAuth(env.CVP_RELAY_DEV_SECRET, { env });
   return NsAccountVerifier.load(env.CVP_NS_ACCOUNT_ADAPTER?.trim());
 }
 
-/** Host side token: an NS Account token supplied by the operator, or a development token. */
-export function createHostTokenSource(env: NodeJS.ProcessEnv = process.env): AccountTokenSource {
+/**
+ * Host side token: an NS Account token provider module (refreshable), a fixed NS Account token
+ * supplied by the operator, or a development token.
+ */
+export async function createHostTokenSource(env: NodeJS.ProcessEnv = process.env): Promise<AccountTokenSource> {
+  const provider = env.CVP_NS_ACCOUNT_TOKEN_PROVIDER?.trim();
   const token = env.CVP_REMOTE_ACCOUNT_TOKEN?.trim();
+  if (provider) {
+    if (token) throw new Error('CVP_NS_ACCOUNT_TOKEN_PROVIDER와 CVP_REMOTE_ACCOUNT_TOKEN은 함께 설정할 수 없습니다. 하나만 사용하세요.');
+    return NsAccountTokenProvider.load(provider);
+  }
   if (token) {
     if (token.startsWith(DEV_PREFIX)) assertDevelopmentAllowed(env);
     return { kind: token.startsWith(DEV_PREFIX) ? 'dev' : 'ns-account', getToken: async () => token };
@@ -149,5 +231,5 @@ export function createHostTokenSource(env: NodeJS.ProcessEnv = process.env): Acc
   if (env.CVP_REMOTE_DEV_ACCOUNT) {
     return new DevAccountAuth(env.CVP_RELAY_DEV_SECRET, { env, accountId: env.CVP_REMOTE_DEV_ACCOUNT.trim(), subject: 'host' });
   }
-  throw new Error('Relay 계정 토큰이 없습니다. CVP_REMOTE_ACCOUNT_TOKEN(NS Account)을 설정하거나, 개발 환경에서는 CVP_RELAY_ENV=development, CVP_REMOTE_DEV_ACCOUNT, CVP_RELAY_DEV_SECRET을 설정하세요.');
+  throw new Error('Relay 계정 토큰이 없습니다. CVP_NS_ACCOUNT_TOKEN_PROVIDER(NS Account 토큰 공급 모듈) 또는 CVP_REMOTE_ACCOUNT_TOKEN(NS Account)을 설정하거나, 개발 환경에서는 CVP_RELAY_ENV=development, CVP_REMOTE_DEV_ACCOUNT, CVP_RELAY_DEV_SECRET을 설정하세요.');
 }

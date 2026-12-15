@@ -50,7 +50,7 @@ CVP_NS_ACCOUNT_ADAPTER=/etc/cvp/ns-account-adapter.mjs cvp relay serve --host 12
 - `CVP_RELAY_ENV`를 설정하지 않으면 **운영 모드**예요. 운영 모드에서는 어댑터가 없으면 시작하지 않아요.
 - TLS는 앞단 리버스 프록시(nginx, Caddy 등)에서 처리하고, Relay는 루프백에 바인딩하세요. WebSocket 업그레이드(`/v1/connect`)를 전달해야 해요.
 - 클라이언트가 Relay에 직접 붙는 배포라면 `CVP_RELAY_MAX_PENDING_PER_ADDRESS=20`처럼 주소별 인증 전 연결 수를 제한할 수 있어요. 리버스 프록시 뒤에서는 모든 클라이언트가 프록시 주소로 보이므로 켜지 말고, 프록시에서 IP별 연결 제한을 거세요.
-- 계정 토큰은 연결 시점에 검증해요. 호스트의 `CVP_REMOTE_ACCOUNT_TOKEN`이 만료되면 다음 재연결부터 거부되고 호스트는 Relay 연결을 멈추므로, 만료 전에 새 토큰으로 호스트를 재시작하세요(NS Account 토큰 갱신 방식은 연동 규격 확정 후 연결 필요). 기기도 토큰이 만료되면 다시 로그인해야 해요.
+- 계정 토큰은 연결 시점에 검증해요(이미 열린 연결은 끊지 않아요). 호스트 토큰 갱신은 3장의 토큰 공급 모듈(`CVP_NS_ACCOUNT_TOKEN_PROVIDER`)로 연결해요. 고정 토큰(`CVP_REMOTE_ACCOUNT_TOKEN`)을 쓰면 만료 후 재연결이 거부되고 호스트가 Relay 연결을 멈추므로, 만료 전에 새 토큰으로 재시작해야 해요. 기기 토큰 갱신은 4장을 보세요.
 - 다른 도메인에서 Web을 제공한다면 `CVP_RELAY_ALLOWED_ORIGINS=https://remote.example.com`.
 - Relay 프로세스 환경에서 공급자 자격 증명 변수(`ANTHROPIC_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, WIF 관련 변수 등)는 시작 시 제거돼요. Relay에 이 값들을 넣지 마세요.
 - 데이터 디렉터리: `registry.json`(호스트·기기 공개키와 계정 매핑), `relay-audit.log`(해시 체인 감사 로그). 비밀값은 저장하지 않아요.
@@ -94,11 +94,31 @@ export CVP_REMOTE_RELAY_URL=https://relay.example.com
 
 또는 `cvp config set remoteRelayUrl https://relay.example.com`. 원격 Relay는 `https`/`wss`만 허용돼요(`http`는 localhost만).
 
-계정 토큰:
-- 운영: `CVP_REMOTE_ACCOUNT_TOKEN`에 NS Account 토큰(발급 방식은 NS Account 연동 시 확정 필요).
+계정 토큰(운영은 둘 중 하나만 설정해요. 둘 다 있으면 시작하지 않아요):
+- 운영, 갱신 지원(권장): `CVP_NS_ACCOUNT_TOKEN_PROVIDER`에 토큰 공급 모듈의 절대 경로.
+- 운영, 고정 토큰: `CVP_REMOTE_ACCOUNT_TOKEN`에 NS Account 토큰. 만료되면 호스트를 재시작해야 해요.
 - 개발: `CVP_RELAY_ENV=development`, `CVP_RELAY_DEV_SECRET`(Relay와 같은 값), `CVP_REMOTE_DEV_ACCOUNT=<accountId>`.
 
 모델 공급자 인증은 기존 방식 그대로이고, 호스트 밖으로 나가지 않아요.
+
+### NS Account 토큰 공급 모듈 (호스트 토큰 갱신)
+
+NS Account의 실제 토큰 발급·갱신 규격은 이 저장소에서 확인할 수 없어서, 검증 어댑터처럼 **운영자가 작성하는 모듈**로 분리했어요.
+
+```js
+// /etc/cvp/ns-account-token.mjs
+export async function getAccountToken() {
+  // NS Account 규격에 맞춰 토큰을 발급·갱신하세요(예: refresh token 교환, 서비스 계정 자격 증명 사용).
+  // 반환: 'opaque-token' 또는 { token: 'opaque-token', expiresAt: 1767225600000 }  (expiresAt은 ms 단위 epoch)
+  // 실패 시: throw
+}
+```
+
+- 호스트는 토큰을 메모리에만 캐시하고, `expiresAt` 60초 전부터는 Relay에 다시 연결할 때 새 토큰을 받아요. `expiresAt`이 없으면 Relay가 거부할 때까지 같은 토큰을 써요.
+- Relay가 토큰을 거부(`unauthorized`)하면 캐시를 버리고 새 토큰으로 다시 연결해요. 연속 3번 거부되면 연결을 멈추고 `/remote status`에 오류를 표시해요.
+- 동시에 여러 번 요청돼도 모듈은 한 번만 호출돼요. 한 번 호출은 30초 안에 끝나야 해요.
+- 빈 값, 공백·제어 문자가 들어간 값, 16KB를 넘는 값, 개발용 토큰(`cvpdev.`), 이미 만료된 토큰은 거부해요. 모듈이 던진 오류 메시지는 로그·상태에 그대로 남기지 않아요(자격 증명 노출 방지).
+- 모듈이 쓰는 refresh token 같은 비밀값은 모듈이 직접 관리해요(파일 권한 0600, 비밀 관리 도구 등). CVP는 이 값을 저장하지 않고, Relay에는 발급된 계정 토큰만 보내요.
 
 ```bash
 cvp --auth api-key remote-control
@@ -140,7 +160,7 @@ cvp remote audit verify
 [Service]
 WorkingDirectory=/srv/project
 Environment=CVP_REMOTE_RELAY_URL=https://relay.example.com
-EnvironmentFile=/etc/cvp/host.env   # ANTHROPIC_API_KEY 또는 WIF 설정, CVP_REMOTE_ACCOUNT_TOKEN
+EnvironmentFile=/etc/cvp/host.env   # ANTHROPIC_API_KEY 또는 WIF 설정, CVP_NS_ACCOUNT_TOKEN_PROVIDER(또는 CVP_REMOTE_ACCOUNT_TOKEN)
 ExecStart=/usr/bin/cvp --auth api-key remote-control
 Restart=on-failure
 KillSignal=SIGTERM
@@ -153,6 +173,7 @@ KillSignal=SIGTERM
 1. 호스트가 출력한 링크를 휴대폰·브라우저에서 열어요(QR로 옮겨도 돼요).
 2. 화면의 **호스트 지문**이 호스트 터미널의 지문과 같은지 확인해요.
 3. 운영에서는 NS Account 토큰을 입력해요(로그인 연동은 NS Account 규격 확정 후 연결 필요).
+   - 기기 쪽 갱신 지점은 `RemoteClient`의 `refreshToken(current)` / `onTokenRefreshed(token)` 옵션이에요. Relay가 저장된 토큰을 거부하면 한 번 호출하고, 새 토큰을 돌려주면 그 토큰으로 다시 연결해요. Web 앱은 NS Account 로그인 규격이 확정되지 않아 아직 이 옵션을 연결하지 않았고, 토큰이 만료되면 다시 페어링해야 해요.
 4. 홈 화면에 추가하면 PWA로 실행돼요. 기기 키는 브라우저 IndexedDB에 추출 불가 키로 저장돼요.
 
 ## 5. Web 제공 위치

@@ -62,6 +62,8 @@ export class RemoteConnector {
   private readonly nonces = new NonceCache();
   private readonly cache = new RequestCache();
   private retry = 0;
+  /** Consecutive account-token refusals since the last accepted connection. */
+  private authFailures = 0;
   private retryTimer?: NodeJS.Timeout;
   private stopped = false;
   state: ConnectorState = 'offline';
@@ -143,6 +145,7 @@ export class RemoteConnector {
       case 'ready':
         this.state = 'online';
         this.retry = 0;
+        this.authFailures = 0;
         this.lastError = undefined;
         this.connectedAt = Date.now();
         this.log(`Relay 연결됨 (${relayHttpBase(this.o.relayUrl)})`);
@@ -154,7 +157,11 @@ export class RemoteConnector {
         return;
       case 'error':
         this.lastError = `${msg.code}: ${msg.message}`;
-        if (['unauthorized', 'forbidden', 'bad_auth'].includes(msg.code)) { this.state = 'rejected'; this.stopped = true; }
+        if (msg.code === 'unauthorized' && this.o.tokens.invalidate && ++this.authFailures <= 2) {
+          // A refreshable token source gets a fresh token on the next connection attempt.
+          this.o.tokens.invalidate();
+          this.log('Relay가 계정 토큰을 거부해 새 토큰으로 다시 연결합니다.');
+        } else if (['unauthorized', 'forbidden', 'bad_auth'].includes(msg.code)) { this.state = 'rejected'; this.stopped = true; }
         this.log(`Relay 오류: ${this.lastError}`);
         return;
       case 'peer_closed': {

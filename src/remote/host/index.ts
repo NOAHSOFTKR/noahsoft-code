@@ -63,7 +63,7 @@ export class RemoteHost {
 
   static async start(o: RemoteHostOptions): Promise<RemoteHost> {
     const dir = o.stateDir ?? remoteHome();
-    const tokens = o.tokens ?? createHostTokenSource();
+    const tokens = o.tokens ?? await createHostTokenSource();
     const identity = await HostIdentity.load(dir);
     const devices = new DeviceStore(dir);
     const monitor = new AuthMonitor(o.authMode, o.federationStatus);

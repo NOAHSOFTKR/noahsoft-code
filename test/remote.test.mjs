@@ -15,7 +15,7 @@ process.env.CVP_RELAY_ENV = 'development';
 delete process.env.NODE_ENV;
 
 const { RelayServer } = await import('../dist/remote/relay.js');
-const { DevAccountAuth, NsAccountVerifier, createRelayVerifier, assertDevelopmentAllowed } = await import('../dist/remote/account.js');
+const { DevAccountAuth, NsAccountVerifier, NsAccountTokenProvider, createRelayVerifier, createHostTokenSource, assertDevelopmentAllowed } = await import('../dist/remote/account.js');
 const { RemoteHost, AuthMonitor } = await import('../dist/remote/host/index.js');
 const { ApprovalBroker } = await import('../dist/remote/host/approvals.js');
 const { remotePromptText } = await import('../dist/remote/host/session.js');
@@ -105,11 +105,11 @@ async function startHost(relayUrl, o = {}) {
   const calls = [];
   const host = await RemoteHost.start({
     cfg, auth: { apiKey: API_KEY }, authMode: o.authMode ?? 'api-key', federationStatus: o.federationStatus, model: 'claude-sonnet-5-5', relayUrl,
-    tokens: new DevAccountAuth(SECRET, { accountId: o.account ?? 'acct-1', env }), persist: o.persist ?? false, stateDir,
+    tokens: o.tokens ?? new DevAccountAuth(SECRET, { accountId: o.account ?? 'acct-1', env }), persist: o.persist ?? false, stateDir,
     approvalTimeoutMs: o.approvalTimeoutMs ?? 60_000, createAgent: fakeAgents(calls),
   });
   cleanups.push(() => host.stop());
-  await waitFor(() => host.connector.state === 'online', 5000, 'host online');
+  if (!o.noWait) await waitFor(() => host.connector.state === 'online', 5000, 'host online');
   return { host, work, stateDir, calls, cfg };
 }
 
@@ -540,4 +540,93 @@ test('큰 이벤트 기록은 프레임 한도 안에서 나눠 받고, 너무 �
   for (let i = 0; i < 100; i++) s.log.push({ kind: 'notice', text: `m${i} ${'y'.repeat(10_000)}` });
   await waitFor(() => events.filter(e => e.event.kind === 'notice').length >= 250, 10_000, 'missed pages');
   assert.equal(client.state, 'online');
+});
+
+test('NS Account 토큰 공급 모듈: 캐시·만료 전 갱신·동시 호출 1회·잘못된 결과 거부', async () => {
+  let n = 0;
+  let exp = Date.now() + 10 * 60_000;
+  const p = new NsAccountTokenProvider(async () => { n++; await new Promise(r => setTimeout(r, 20)); return { token: `ns-${n}`, expiresAt: exp }; });
+  const [a, b] = await Promise.all([p.getToken(), p.getToken()]);
+  assert.equal(a, 'ns-1'); assert.equal(b, 'ns-1'); assert.equal(n, 1, '동시 호출은 공급 모듈을 한 번만 부름');
+  assert.equal(await p.getToken(), 'ns-1', '만료 전에는 캐시 사용');
+  exp = Date.now() + 30_000; p.invalidate();
+  assert.equal(await p.getToken(), 'ns-2');
+  assert.equal(await p.getToken(), 'ns-3', '만료 60초 이내면 새로 받음');
+  p.invalidate();
+  assert.equal(p.expiresAt, undefined);
+  // A plain string without expiry is reused until the relay refuses it.
+  let m = 0;
+  const plain = new NsAccountTokenProvider(async () => `plain-${++m}`);
+  assert.equal(await plain.getToken(), 'plain-1'); assert.equal(await plain.getToken(), 'plain-1');
+  plain.invalidate(); assert.equal(await plain.getToken(), 'plain-2');
+  // Invalid provider results; the provider's own error text never surfaces.
+  const dev = new DevAccountAuth(SECRET, { env });
+  for (const bad of ['', '  ', 'a b', 'x\ny', dev.mint('acct-1'), { token: 'ok', expiresAt: Date.now() - 1 }, { token: 'ok', extra: 1 }, 42, null, 'x'.repeat(20_000)]) {
+    await assert.rejects(new NsAccountTokenProvider(async () => bad).getToken(), (e) => e.name === 'Error' && /NS Account/.test(e.message), JSON.stringify(bad)?.slice(0, 40));
+  }
+  await assert.rejects(new NsAccountTokenProvider(async () => { throw new Error('secret-endpoint-detail'); }).getToken(), (e) => !/secret-endpoint-detail/.test(e.message));
+  await assert.rejects(new NsAccountTokenProvider(() => new Promise(() => undefined), { timeoutMs: 50 }).getToken(), /받지 못했습니다/);
+  // Module loading and configuration.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-ns-provider-'));
+  const mod = path.join(dir, 'provider.mjs');
+  fs.writeFileSync(mod, "export async function getAccountToken() { return { token: 'from-module', expiresAt: Date.now() + 3600_000 }; }\n");
+  const src = await createHostTokenSource({ CVP_NS_ACCOUNT_TOKEN_PROVIDER: mod });
+  assert.equal(src.kind, 'ns-account'); assert.equal(await src.getToken(), 'from-module'); assert.equal(typeof src.invalidate, 'function');
+  await assert.rejects(createHostTokenSource({ CVP_NS_ACCOUNT_TOKEN_PROVIDER: mod, CVP_REMOTE_ACCOUNT_TOKEN: 't' }), /함께 설정할 수 없습니다/);
+  await assert.rejects(createHostTokenSource({ CVP_NS_ACCOUNT_TOKEN_PROVIDER: 'relative.mjs' }), /절대 경로/);
+  const empty = path.join(dir, 'empty.mjs'); fs.writeFileSync(empty, 'export const x = 1;\n');
+  await assert.rejects(createHostTokenSource({ CVP_NS_ACCOUNT_TOKEN_PROVIDER: empty }), /getAccountToken/);
+});
+
+test('호스트: Relay가 토큰을 거부하면 새 NS Account 토큰으로 재연결, 계속 거부되면 중단', async () => {
+  const valid = new Set(['ns-good']);
+  const verifier = { kind: 'ns-account', verify: async (t) => { if (!valid.has(t)) throw new Error('bad'); return { accountId: 'acct-ns', subject: 'host', development: false }; } };
+  const relay = new RelayServer({ verifier, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-relay-ns-')) });
+  const { url } = await relay.listen(0);
+  cleanups.push(() => relay.close());
+  const issued = ['ns-stale', 'ns-good'];
+  let calls = 0;
+  const tokens = new NsAccountTokenProvider(async () => issued[Math.min(calls++, issued.length - 1)]);
+  const { host } = await startHost(url, { tokens, noWait: true });
+  await waitFor(() => host.connector.state === 'online', 8000, 'host online after refresh');
+  assert.equal(calls, 2, '거부된 토큰을 버리고 한 번 더 받음');
+  await host.stop();
+
+  // A provider that keeps returning refused tokens stops after a bounded number of attempts.
+  let refused = 0;
+  const always = new NsAccountTokenProvider(async () => `ns-refused-${++refused}`);
+  const second = await startHost(url, { tokens: always, noWait: true });
+  await waitFor(() => second.host.connector.state === 'rejected', 15_000, 'host rejected');
+  assert.equal(refused, 3);
+  assert.doesNotMatch(String(second.host.connector.status().lastError), /ns-refused/);
+});
+
+test('기기: 계정 토큰 거부 시 refreshToken으로 한 번 갱신 후 재연결, 갱신 실패면 다시 로그인 요구', async () => {
+  const { url, verifier } = await startRelay();
+  const { host } = await startHost(url);
+  const offer = await host.pair();
+  const identity = await generateIdentity(false);
+  const creds = await pairDevice({ link: parsePairingLink(offer.url), identity, name: 'refresh-device', socket });
+  const saved = [];
+  let asked = 0;
+  const client = new RemoteClient({
+    creds, identity, socket, clientName: 'test', requestTimeoutMs: 5000,
+    refreshToken: async () => { asked++; return verifier.mint('acct-1', 'device', 3600); },
+    onTokenRefreshed: (t) => { saved.push(t); },
+  });
+  cleanups.push(async () => client.close());
+  await client.connect();
+  creds.token = 'cvpdev.invalid.token';
+  client.dropConnection();
+  await waitFor(() => client.state === 'online' && saved.length === 1, 10_000, 'client refreshed');
+  assert.equal(asked, 1);
+  assert.equal((await verifier.verify(saved[0])).accountId, 'acct-1');
+
+  const failing = new RemoteClient({ creds: { ...creds, token: saved[0] }, identity, socket, clientName: 'test', requestTimeoutMs: 5000, refreshToken: async () => undefined });
+  cleanups.push(async () => failing.close());
+  client.close();
+  await failing.connect();
+  failing.o.creds.token = 'cvpdev.invalid.token';
+  failing.dropConnection();
+  await waitFor(() => failing.state === 'failed', 10_000, 'client failed');
 });
