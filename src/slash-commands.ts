@@ -40,7 +40,7 @@ export interface SlashChoice {
 interface SlashArgument {
   name: string;
   help: string;
-  kind: 'mode' | 'model' | 'task' | 'text' | 'setting';
+  kind: 'mode' | 'model' | 'task' | 'text' | 'setting' | 'permission';
   required?: boolean;
   multiple?: boolean;
 }
@@ -58,6 +58,14 @@ const taskArgument = (multiple: boolean): SlashArgument => ({
   required: true,
   multiple,
 });
+const PERMISSION_SUBCOMMANDS: SlashChoice[] = [
+  { value: 'auto', label: 'auto', description: '문맥 자동 권한 켜기' },
+  { value: 'context', label: 'context', description: '현재 허용·금지와 근거' },
+  { value: 'history', label: 'history', description: '최근 판정 기록' },
+  { value: 'explain', label: 'explain', description: '요청·허용 ID의 판정 근거' },
+  { value: 'revoke', label: 'revoke', description: '허용 철회 또는 금지 해제' },
+  { value: 'reset', label: 'reset', description: '모든 허용·금지 초기화' },
+];
 const modeArgument: SlashArgument = { name: '권한 모드', help: '적용할 권한 모드입니다. 비워 두면 현재 모드를 표시해요.', kind: 'mode' };
 const commands: SlashCommand[] = [
   ...['config', 'setting'].map((name): SlashCommand => ({
@@ -89,7 +97,7 @@ const commands: SlashCommand[] = [
   { name: 'resume', description: '이전 세션 이어가기', argument: { name: '세션 번호 또는 ID', help: '/sessions에 나오는 번호나 ID를 입력하세요 (선택 사항).', kind: 'text' } },
   { name: 'exit', description: 'CVP 종료' },
   { name: 'quit', description: 'CVP 종료 (/exit와 동일)' },
-  { name: 'permissions', description: '현재 권한 확인 또는 변경 (/mode와 동일)', argument: modeArgument },
+  { name: 'permissions', description: '권한 모드 변경과 문맥 자동 권한(auto) 관리', argument: { name: '모드 또는 하위 명령', help: 'auto · context · history [개수] · explain <ID> · revoke <ID> · reset, 또는 권한 모드', kind: 'permission' } },
 ];
 
 type Palette = {
@@ -135,6 +143,12 @@ export function slashPalette(draft: string, models: readonly string[], tasks: ()
   switch (argument.kind) {
     case 'mode':
       choices = PERMISSION_MODES.map(mode => ({ value: mode, label: mode, description: MODE_INFO[mode].desc }));
+      break;
+    case 'permission':
+      choices = [
+        ...PERMISSION_SUBCOMMANDS,
+        ...PERMISSION_MODES.filter(mode => mode !== 'auto').map(mode => ({ value: mode, label: mode, description: MODE_INFO[mode].desc })),
+      ];
       break;
     case 'model':
       choices = [...new Set(models)].map(value => ({ value, label: value }));

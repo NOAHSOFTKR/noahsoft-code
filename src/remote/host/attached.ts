@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentSession, AgentStreamEvent, TurnOutcome } from '../../agent.js';
 import type { CostTracker } from '../../cost.js';
-import { parsePermissionMode, permissionRank, type ApprovalContext, type Asker, type CvpPermissionMode, type PermissionState } from '../../permissions.js';
+import { parsePermissionMode, modeWithin, type ApprovalContext, type Asker, type CvpPermissionMode, type PermissionState } from '../../permissions.js';
 import type { TurnRecord } from '../../turn-history.js';
 import type { QueueEntryView, SessionView } from '../shared/protocol.js';
 import type { ApprovalBroker } from './approvals.js';
@@ -114,7 +114,7 @@ export class AttachedSession implements RemoteSession {
 
   setMode(mode: CvpPermissionMode, by: string) {
     const next = parsePermissionMode(mode);
-    if (permissionRank(next) > permissionRank(this.o.permState.mode)) throw new RemoteError('policy', `원격에서는 권한 모드를 더 넓힐 수 없습니다(현재 ${this.o.permState.mode}).`);
+    if (!modeWithin(next, this.o.permState.mode)) throw new RemoteError('policy', `원격에서는 권한 모드를 더 넓힐 수 없습니다(현재 ${this.o.permState.mode}).`);
     this.o.permState.mode = next;
     this.o.audit('session.mode', { session: this.id, by, mode: next });
     this.o.onModeChange();

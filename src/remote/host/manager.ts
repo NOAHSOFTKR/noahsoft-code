@@ -4,7 +4,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { ResolvedConfig } from '../../config.js';
 import { cvpHome } from '../../config.js';
-import { parsePermissionMode, permissionRank, type CvpPermissionMode } from '../../permissions.js';
+import { parsePermissionMode, modeWithin, type CvpPermissionMode } from '../../permissions.js';
 import { AuditLog } from '../audit.js';
 import { readJson, writePrivateJson } from '../fsutil.js';
 import type { ApprovalView, AuthStatusView, HostEvent, SessionEventEnvelope, SessionView } from '../shared/protocol.js';
@@ -107,7 +107,7 @@ export class SessionManager {
       if (s.cwd !== this.o.cfg.cwd) continue; // A host serves one workspace.
       let mode: CvpPermissionMode;
       try { mode = parsePermissionMode(s.mode); } catch { continue; }
-      if (permissionRank(mode) > permissionRank(this.ceiling)) mode = this.ceiling;
+      if (!modeWithin(mode, this.ceiling)) mode = this.ceiling;
       const restored: PersistedSession = { ...s, mode };
       this.add(new HeadlessSession(this.sessionOptions({ title: s.title, mode, restored })));
       this.audit.record('session.recovered', { session: s.id, interrupted: s.running, queued: s.queue.length });
@@ -137,7 +137,7 @@ export class SessionManager {
   create(p: { title?: string; mode?: CvpPermissionMode; model?: string; resume?: string; by: string }): RemoteSession {
     if (this.sessions.size >= 20) throw new RemoteError('busy', '세션 수 한도(20)에 도달했습니다.');
     const mode = p.mode ?? this.ceiling;
-    if (permissionRank(mode) > permissionRank(this.ceiling)) throw new RemoteError('policy', `권한 모드 ${mode}는 호스트 상한 ${this.ceiling}을 넘습니다.`);
+    if (!modeWithin(mode, this.ceiling)) throw new RemoteError('policy', `권한 모드 ${mode}는 호스트 상한 ${this.ceiling}을 넘습니다.`);
     if (p.model && p.model !== this.o.model) throw new RemoteError('policy', '원격에서는 호스트에 설정된 모델만 사용할 수 있습니다. 모델 변경은 호스트에서 하세요.');
     const restored: PersistedSession | undefined = p.resume ? {
       id: crypto.randomUUID(), title: p.title ?? `재개 ${p.resume.slice(0, 8)}`, sdkSessionId: p.resume, model: this.o.model, mode, cwd: this.o.cfg.cwd,

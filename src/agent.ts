@@ -298,6 +298,7 @@ export class AgentSession {
     this.interrupted = false;
     if (this.steerReceiptTimer) clearTimeout(this.steerReceiptTimer);
     this.steerReceiptTimer = undefined;
+    if (!this.o.reviewOnly) this.o.permState.contextual?.endTurn(this.lastText);
     for (const [id, receipt] of this.steerIds) {
       if (!this.dead) this.lateSteers.set(id, receipt);
       receipt?.(id, this.dead ? 'failed' : 'unconfirmed');
@@ -323,6 +324,11 @@ export class AgentSession {
     this.canSteer = !this.o.reviewOnly && !text.trimStart().startsWith('/');
     this.lastText = '';
     const id=randomUUID();
+    // 사용자가 직접 입력한 요청만 권한 해석에 보낸다. 도구 판정은 해석이 끝날 때까지 기다린다.
+    // auto가 아니면 모델을 호출하지 않고 기록만 해 두었다가 auto로 돌아올 때 해석한다(그 사이의 철회·금지를 놓치지 않도록).
+    if (!this.o.reviewOnly && !text.trimStart().startsWith('/')) {
+      void this.o.permState.contextual?.observeUserMessage(text, { source: 'prompt', interpret: this.o.permState.mode === 'auto' });
+    }
     const done = new Promise<TurnOutcome>((resolve) => (this.pending = { id, resolve }));
     this.spinner.start('응답 대기 중… (Ctrl+C 중단)');
     this.input.push({
@@ -374,6 +380,7 @@ export class AgentSession {
     }
     this.steerIds.set(id, onReceipt);
     onReceipt?.(id, 'pending');
+    if (!this.o.reviewOnly) void this.o.permState.contextual?.observeUserMessage(value, { source: 'steer', assistantText: this.lastText || undefined, interpret: this.o.permState.mode === 'auto' });
     return true;
   }
 
@@ -518,6 +525,7 @@ export class AgentSession {
       this.tools = msg.tools ?? [];
       this.o.tracker.bindSession(msg.session_id);
       if (!this.o.reviewOnly) this.todos.bind(msg.session_id);
+      if (!this.o.reviewOnly) this.o.permState.contextual?.bindSession(msg.session_id);
       if (msg.apiKeySource !== (this.o.federation ? 'none' : 'ANTHROPIC_API_KEY')) {
         this.dead = `설정된 인증 방식과 SDK 인증 출처가 일치하지 않습니다(apiKeySource=${msg.apiKeySource}).`;
         this.out(ui.err(`\n✖ ${this.dead}\n`));
@@ -592,7 +600,7 @@ export class AgentSession {
   private lastApiError: string | undefined;
   private interrupted = false;
 
-  private notice(text:string):void {this.emit({ type: 'notice', text });this.spinner.stop();this.md.flush();this.out(ui.dim(`\n${text}\n`));this.o.onBackgroundUpdate?.();}
+  notice(text:string):void {this.emit({ type: 'notice', text });this.spinner.stop();this.md.flush();this.out(ui.dim(`\n${text}\n`));this.o.onBackgroundUpdate?.();}
   listTasks(){return [...(this.agentTools?.list().map(task=>({...task,task_id:task.agent_id,type:'agent'}))??[]),...this.backgroundTasks.list()];}
   async taskStatus(id:string){return this.agentTools?.has(id)?this.agentTools.wait(id,0):this.backgroundTasks.read(id);}
   async stopTask(id:string){return this.agentTools?.has(id)?this.agentTools.stopOne(id):this.backgroundTasks.stop(id);}

@@ -21,6 +21,8 @@ import {
 import { BudgetExceededError, CostTracker, loadLedger } from './cost.js';
 import { apiClient, checkKeyOnline, listModels, probeModel, retrieveModel } from './models.js';
 import { newPermissionState, PathGuard } from './permissions.js';
+import { ContextualPermissions } from './context-permissions.js';
+import { SdkPermissionInterpreter } from './permission-interpreter.js';
 import { ui } from './render.js';
 
 const VERSION = '0.1.0';
@@ -44,7 +46,7 @@ ${chalk.bold('사용법')}
   cvp profile list | show <name> | delete <name>
   cvp profile run <name>            저장 설정으로 실행 (명령행 옵션으로 덮어쓰기)
   cvp mcp add|list|remove|header-env 외부 MCP 서버 관리
-  cvp config set <key> <value>     설정 저장 (effort, model, maxSessionCostUsd, permissionMode, sandbox, additionalDirectories, expectedOrgId, enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit, steerEnabled, interruptKey, keymap, turnDetails, promptHistory, subagentMaxTurns, subagentIdleSeconds)
+  cvp config set <key> <value>     설정 저장 (effort, model, maxSessionCostUsd, permissionMode, sandbox, additionalDirectories, expectedOrgId, enterAction, ctrlEnterAction, shiftEnterAction, slashEnterSubmit, steerEnabled, interruptKey, keymap, turnDetails, promptHistory, subagentMaxTurns, subagentIdleSeconds, permissionClassifierModel)
   cvp config get [key] | unset <key> | path
 
 ${chalk.bold('옵션')}
@@ -55,7 +57,7 @@ ${chalk.bold('옵션')}
   -r, --resume <id>      세션 재개
   -c, --continue         이 디렉터리의 가장 최근 세션 이어가기
   -b, --budget <usd>     세션 예상 비용 한도 (CVP_MAX_SESSION_COST_USD 보다 우선)
-      --permission-mode <m> 권한 모드: default | acceptEdits | plan | bypass | fullbypass (CVP_PERMISSION_MODE)
+      --permission-mode <m> 권한 모드: default | acceptEdits | plan | bypass | fullbypass | auto (CVP_PERMISSION_MODE)
       --supervised      fullbypass 실행 시 24시간 감독 중임을 명시적으로 확인
       --cwd <dir>        작업 디렉터리
       --remote           대화형 세션을 원격 제어에 연결(/remote start 와 같음, --relay <url>)
@@ -282,6 +284,15 @@ async function cmdPrint(prompt: string, cfg: ResolvedConfig, opts: { resume?: st
       catch (err) { if (signal?.aborted) return 'n'; throw err; }
     };
   }
+  const permState = newPermissionState(cfg.permissionMode, cfg.supervised);
+  if (cfg.permissionMode === 'auto') {
+    // -p에서는 프롬프트 자체가 사용자 입력이다. 거기서 허용한 범위만 자동 승인하고, 나머지 ASK는 비대화형이라 거부된다.
+    permState.contextual = new ContextualPermissions({
+      cwd: cfg.cwd, sessionId: opts.resume, secret: apiKey,
+      notice: (text) => { if (!opts.json) process.stderr.write(ui.dim(`${text}\n`)); },
+      interpreter: new SdkPermissionInterpreter({ apiKey, cwd: cfg.cwd, tracker: () => tracker, model: () => cfg.permissionClassifierModel ?? session.activeModel }),
+    });
+  }
   const session = new AgentSession({
     apiKey,
     model,
@@ -294,7 +305,7 @@ async function cmdPrint(prompt: string, cfg: ResolvedConfig, opts: { resume?: st
     continueLast: opts.continueLast,
     tracker,
     guard: new PathGuard(cfg.cwd, cfg.additionalDirectories),
-    permState: newPermissionState(cfg.permissionMode, cfg.supervised),
+    permState,
     ask,
     sandbox: cfg.sandbox,
     raw: opts.raw || !process.stdout.isTTY,
@@ -308,6 +319,7 @@ async function cmdPrint(prompt: string, cfg: ResolvedConfig, opts: { resume?: st
   try {
     const costBefore=tracker.sessionCost;
     const o = await session.send(prompt);
+    await permState.contextual?.settled();
     await session.close();
     const finalTurnCost=tracker.sessionCost-costBefore;
     if (opts.json) {
@@ -326,6 +338,13 @@ async function cmdPrint(prompt: string, cfg: ResolvedConfig, opts: { resume?: st
             runtime_status: session.runtimeStatus.snapshot(),
             todos: session.todos.snapshot(),
             background_tasks: session.listTasks(),
+            ...(permState.contextual ? { contextual_permissions: {
+              grants: permState.contextual.allGrants(),
+              prohibitions: permState.contextual.allProhibitions(),
+              decisions: permState.contextual.history(100),
+              classifier_cost_usd: tracker.ledger.classifier?.costUsd ?? 0,
+              classifier_calls: tracker.ledger.classifier?.calls ?? 0,
+            } } : {}),
           },
           null,
           2,

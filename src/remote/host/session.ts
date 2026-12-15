@@ -7,7 +7,7 @@ import { AgentSession, type AgentStreamEvent, type CommandEvidence } from '../..
 import { redactSecrets } from '../../auth.js';
 import type { ResolvedConfig } from '../../config.js';
 import { BudgetExceededError, CostTracker } from '../../cost.js';
-import { newPermissionState, parsePermissionMode, PathGuard, permissionRank, type ApprovalContext, type CvpPermissionMode, type PermissionState } from '../../permissions.js';
+import { newPermissionState, parsePermissionMode, PathGuard, modeWithin, type ApprovalContext, type CvpPermissionMode, type PermissionState } from '../../permissions.js';
 import { TurnHistory, TURN_HISTORY_LIMIT, type TurnRecord } from '../../turn-history.js';
 import { captureTurnFiles, compareTurnFiles, worktreeDiff } from '../../worktree-diff.js';
 import type { ApprovalView, QueueEntryView, SessionEvent, SessionStatus, SessionView, UsageView } from '../shared/protocol.js';
@@ -171,7 +171,7 @@ export class HeadlessSession implements RemoteSession {
     this.id = r?.id ?? o.id ?? randomUUID();
     this.title = r?.title ?? o.title;
     this.log = new EventLog(this.id);
-    if (permissionRank(o.mode) > permissionRank(o.ceiling)) throw new RemoteError('policy', `요청한 권한 모드(${o.mode})가 호스트 상한(${o.ceiling})을 넘습니다.`);
+    if (!modeWithin(o.mode, o.ceiling)) throw new RemoteError('policy', `요청한 권한 모드(${o.mode})가 호스트 상한(${o.ceiling})을 넘습니다.`);
     this.permState = newPermissionState(o.mode, o.mode === 'fullbypass' && o.supervised);
     this.guard = new PathGuard(o.cfg.cwd, o.cfg.additionalDirectories);
     this.model = r?.model ?? o.model;
@@ -358,7 +358,7 @@ export class HeadlessSession implements RemoteSession {
   setMode(mode: CvpPermissionMode, by: string) {
     const next = parsePermissionMode(mode);
     // Remote clients may only tighten the policy, never relax it.
-    if (permissionRank(next) > permissionRank(this.permState.mode)) throw new RemoteError('policy', `원격에서는 권한 모드를 더 넓힐 수 없습니다(현재 ${this.permState.mode}).`);
+    if (!modeWithin(next, this.permState.mode)) throw new RemoteError('policy', `원격에서는 권한 모드를 더 넓힐 수 없습니다(현재 ${this.permState.mode}).`);
     this.permState.mode = next;
     this.o.audit('session.mode', { session: this.id, by, mode: next });
     this.changed();

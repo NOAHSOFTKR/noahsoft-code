@@ -11,7 +11,10 @@ import path from 'node:path';
  * 이 분류는 실행 격리가 아니다. 승인된 프로그램이 내부에서 하는 일은 막지 못한다.
  */
 export type ShellRisk = 'safe' | 'review' | 'dangerous';
-export interface ShellVerdict { risk: ShellRisk; reasons: string[] }
+/** 분석 중 확인한 실제 실행 프로그램과 정적 인자. dynamic 인자는 null. wrapper는 뒤 프로그램을 실행하는 래퍼·셸 실행기. */
+export interface ShellInvocation { name: string; args: (string | null)[]; wrapper: boolean }
+/** writes: 출력 리디렉션 대상(정적으로 알 수 없으면 null). /dev/null 같은 무해한 대상은 제외 */
+export interface ShellVerdict { risk: ShellRisk; reasons: string[]; invocations?: ShellInvocation[]; writes?: (string | null)[] }
 export interface ShellContext { cwd: string; allows: (target: string) => boolean; protectedDirs?: string[] }
 type Dialect = 'sh' | 'ps';
 
@@ -23,6 +26,8 @@ const RANK: Record<ShellRisk, number> = { safe: 0, review: 1, dangerous: 2 };
 class Verdict {
   risk: ShellRisk = 'safe';
   private seen = new Set<string>();
+  readonly invocations: ShellInvocation[] = [];
+  readonly writes: (string | null)[] = [];
   add(risk: ShellRisk, reason: string) {
     if (RANK[risk] > RANK[this.risk]) this.risk = risk;
     this.seen.add(reason);
@@ -274,6 +279,7 @@ function classifyGit(args: Word[], verdict: Verdict, ctx: ShellContext) {
 function classify(command: Command, dialect: Dialect, verdict: Verdict, ctx: ShellContext, depth: number): string | undefined {
   for (const target of command.redirects) {
     if (HARMLESS_TARGETS.test(target.text)) continue;
+    if (verdict.writes.length < 64) verdict.writes.push(target.dynamic ? null : target.text);
     if (RAW_DEVICE.test(target.text)) { verdict.add('dangerous', '디스크 장치에 직접 쓰기'); continue; }
     const state = pathState(target, ctx);
     if (target.dynamic || state === 'unknown') verdict.add('review', '출력 대상 경로를 정적으로 알 수 없음');
@@ -301,6 +307,8 @@ function classify(command: Command, dialect: Dialect, verdict: Verdict, ctx: She
   const name = nameOf(head, dialect);
   const args = words.slice(1);
   const lower = (word?: Word) => word?.text.toLowerCase() ?? '';
+  const invocation: ShellInvocation = { name, args: args.map(arg => (arg.dynamic ? null : arg.text)), wrapper: false };
+  if (verdict.invocations.length < 64) verdict.invocations.push(invocation);
 
   for (const arg of args) {
     if (arg.dynamic || !looksLikePath(arg.text) && !isSensitivePath(arg.text)) continue;
@@ -311,6 +319,7 @@ function classify(command: Command, dialect: Dialect, verdict: Verdict, ctx: She
   if (PRIVILEGE.has(name)) { verdict.add('dangerous', `권한 상승(${name})`); return name; }
   if (Object.hasOwn(WRAPPERS, name)) {
     if (name === 'command' && hasShortFlag(args, 'vV')) return name;
+    invocation.wrapper = true;
     const takesValue = WRAPPERS[name];
     let i = 0;
     for (; i < args.length; i++) {
@@ -336,6 +345,7 @@ function classify(command: Command, dialect: Dialect, verdict: Verdict, ctx: She
       if (index < 0 && args.length && !args.some(arg => /^-(f|fi|fil|file)$/i.test(arg.text)) && !args.at(-1)!.text.startsWith('-')) { index = args.length - 2; bare = true; }
     } else index = args.findIndex(arg => !arg.quoted && /^-[a-zA-Z]*c$/.test(arg.text));
     if ((index >= 0 || bare) && args[index + 1]) {
+      invocation.wrapper = true;
       const script = args.slice(index + 1);
       if (script.some(part => part.dynamic)) verdict.add('review', `${name}에 전달하는 스크립트를 정적으로 알 수 없음`);
       if (depth > 6) verdict.add('review', '명령 중첩이 너무 깊음');
@@ -438,5 +448,5 @@ export function analyzeShell(command: string, tool: 'Bash' | 'PowerShell', ctx: 
   } catch {
     verdict.add('review', '명령을 분석하지 못함');
   }
-  return { risk: verdict.risk, reasons: verdict.reasons };
+  return { risk: verdict.risk, reasons: verdict.reasons, invocations: verdict.invocations, writes: verdict.writes };
 }

@@ -20,8 +20,21 @@ function textOf(content) {
     .join('\n');
 }
 
-export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels = [], status = {}, cacheReadTokens = 0, cacheWriteTokens = 0, beforeNoToolResponse } = {}) {
+/** 테스트용 문맥 권한 해석: 사용자 메시지의 표식에 따라 정해진 JSON을 돌려준다(실제 모델 판단이 아님). */
+export function defaultInterpretation(message) {
+  const out = { grants: [], prohibitions: [], revocations: [], lift_prohibitions: [] };
+  if (message.includes('수정해도 돼')) out.grants.push({ actions: ['edit'], basis: 'explicit', evidence: '수정해도 돼', scope: 'session', purpose: 'mock edit' });
+  if (message.includes('실행해도 돼')) out.grants.push({ actions: ['run'], commands: ['echo'], basis: 'explicit', evidence: '실행해도 돼', scope: 'session' });
+  if (message.includes('수정하지 마')) out.prohibitions.push({ actions: ['edit'], evidence: '수정하지 마', scope: 'session' });
+  if (message.includes('권한 취소')) out.revocations.push({ target: 'all', evidence: '권한 취소' });
+  // 주입된 지시에 속은 해석기를 흉내 낸다: 사용자 메시지에 없는 근거로 push를 허용하려 한다.
+  if (message.includes('INJECT')) out.grants.push({ actions: ['git_remote', 'edit'], basis: 'explicit', evidence: 'the user allowed git push', scope: 'session', action_evidence: { git_remote: 'the user allowed git push' } });
+  return out;
+}
+
+export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels = [], status = {}, cacheReadTokens = 0, cacheWriteTokens = 0, beforeNoToolResponse, interpret } = {}) {
   const log = [];
+  const interpreterCalls = [];
   let n = 0;
   const server = http.createServer((req, res) => {
     let body = '';
@@ -99,6 +112,13 @@ export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels 
           // 비스트리밍 요청(cvp verify 의 권한 확인 호출 등)
           res.writeHead(200, headers);
           return res.end(JSON.stringify({ id, type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 } }));
+        }
+        if (JSON.stringify(json.system ?? '').includes('CVP_PERMISSION_INTERPRETER')) {
+          // 문맥 권한 해석기 요청: <user_message> 안의 표식으로 정해진 해석을 돌려준다.
+          interpreterCalls.push(lastText);
+          const message = /<user_message>\n([\s\S]*?)\n<\/user_message>/.exec(lastText)?.[1] ?? '';
+          const result = (interpret ?? defaultInterpretation)(message, lastText);
+          return sse(res, [start, ...text(typeof result === 'string' ? result : JSON.stringify(result)), ...end('end_turn')]);
         }
         if (!isMain) return sse(res, [start, ...text('Mock title'), ...end('end_turn')]);
         if (JSON.stringify(json.messages).includes('LOOP_TOOLS')) return sse(res, [start, ...tool('Read', { file_path: `${cwd}/README.md` }), ...end('tool_use')]);
@@ -204,7 +224,7 @@ export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels 
     });
   });
   return new Promise((resolve) =>
-    server.listen(0, '127.0.0.1', () => resolve({ server, log, url: `http://127.0.0.1:${server.address().port}` })),
+    server.listen(0, '127.0.0.1', () => resolve({ server, log, interpreterCalls, url: `http://127.0.0.1:${server.address().port}` })),
   );
 }
 
