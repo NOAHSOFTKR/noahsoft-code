@@ -15,7 +15,7 @@ export const AGENT_TOOL_NAMES = ['spawn_agent', 'send_message', 'wait_agent'].ma
 export class AgentTools {
   private workers = new Map<string, Worker>();
   private closed = false;
-  constructor(private o: { apiKey: string; cwd: string; guard: PathGuard; model: () => string; effort?: Options['effort']; tracker: CostTracker; permState: PermissionState; queue: PermissionQueue; ask?: Asker; beforePrompt?: () => void; write?: (s: string) => void; sandbox: boolean; maxTurns?: number; idleMs?: number; agentsEnabled?: boolean; tasks?: BackgroundTasks; todos?: TodoList; notice?: (text:string)=>void; listTasks?:()=>unknown; readTask?:(id:string)=>unknown|Promise<unknown>; stopTask?:(id:string)=>unknown|Promise<unknown> }) {}
+  constructor(private o: { apiKey?: string; federation?: Record<string, string>; cwd: string; guard: PathGuard; model: () => string; effort?: Options['effort']; tracker: CostTracker; permState: PermissionState; queue: PermissionQueue; ask?: Asker; beforePrompt?: () => void; write?: (s: string) => void; sandbox: boolean; maxTurns?: number; idleMs?: number; agentsEnabled?: boolean; tasks?: BackgroundTasks; todos?: TodoList; notice?: (text:string)=>void; listTasks?:()=>unknown; readTask?:(id:string)=>unknown|Promise<unknown>; stopTask?:(id:string)=>unknown|Promise<unknown> }) {}
 
   private view(w: Worker) { return { agent_id: w.id, role: w.role, status: w.status, result: w.result, error: w.error, permission_mode: w.permissions.mode, background: w.background,
     remaining_budget_usd: this.o.tracker.remainingUsd, budget_limit_usd: this.o.tracker.limitUsd,
@@ -28,7 +28,6 @@ export class AgentTools {
   }
   spawn(role: 'explorer' | 'reviewer', message: string, permissionMode?: CvpPermissionMode, background = false) {
     if (this.closed) throw new Error('에이전트 관리자가 종료되었습니다.');
-    if (this.workers.size >= 16) throw new Error('세션당 최대 16개 에이전트까지 보관합니다. 기존 에이전트에 send_message를 사용하세요.');
     const w: Worker = { id: randomUUID(), role, status: 'completed', background, permissions: childPermissionState(this.o.permState, permissionMode) };
     this.launch(w, message);
     this.workers.set(w.id, w);
@@ -52,7 +51,6 @@ export class AgentTools {
   private launch(w: Worker, message: string): void {
     if (this.closed) throw new Error('에이전트 관리자가 종료되었습니다.');
     if (!message.trim() || message.length > 32000) throw new Error('메시지는 1~32000자여야 합니다.');
-    if ([...this.workers.values()].filter((x) => x.status === 'running').length >= 3) throw new Error('동시에 최대 3개 에이전트만 실행할 수 있습니다.');
     this.o.tracker.assertWithinBudget();
     w.status = 'running'; w.result = undefined; w.error = undefined;
     w.abort = new AbortController();
@@ -83,7 +81,7 @@ export class AgentTools {
       const definition = subagentDefinitions(this.o.effort)[w.role];
       const guardHook = pathGuardHook(this.o.guard, w.permissions);
       const q = w.q = query({ prompt: message, options: {
-        model: this.o.model(), effort: this.o.effort, cwd: this.o.cwd, env: { ...buildAgentEnv(this.o.apiKey), ENABLE_TOOL_SEARCH: 'false' },
+        model: this.o.model(), effort: this.o.effort, cwd: this.o.cwd, env: { ...buildAgentEnv(this.o.apiKey, this.o.federation), ENABLE_TOOL_SEARCH: 'false' },
         resume: w.sessionId, tools: SUBAGENT_TOOLS.filter(name=>!name.startsWith('mcp__')),
         ...(this.o.todos?{mcpServers:{cvp_progress:todoServer(this.o.todos,w.id,this.o.notice)}}:{}),
         settingSources: [], permissionMode: 'default', maxTurns: maxTurns > 0 ? maxTurns : undefined, includePartialMessages: true,
@@ -101,7 +99,7 @@ export class AgentTools {
         if (msg.type !== 'system' && msg.type !== 'result') continue;
         if(msg.type==='system')this.o.tasks?.observe(w.id,msg,(id)=>q.stopTask(id));
         if (msg.type === 'system' && msg.subtype === 'init') {
-          if (msg.apiKeySource !== 'ANTHROPIC_API_KEY') throw new Error('서브에이전트 인증 출처가 올바르지 않습니다.');
+          if (msg.apiKeySource !== (this.o.federation ? 'none' : 'ANTHROPIC_API_KEY')) throw new Error('서브에이전트 인증 출처가 올바르지 않습니다.');
           w.sessionId = msg.session_id;
         }
         if (msg.type === 'result') {

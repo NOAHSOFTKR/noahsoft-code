@@ -52,3 +52,43 @@ test('turn checks display observed shell success and failure output', async () =
     fs.rmSync(ws.base, { recursive: true, force: true });
   }
 });
+
+test('resumed session restores matching patch and failed output and continues numbering', async () => {
+  const ws = tempWorkspace();
+  const mock = await startMock();
+  const options = { cwd: ws.work, env: mockEnv(mock.url, ws.home) };
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: ws.work });
+    const first = await runCli(['--permission-mode', 'bypass'], {
+      ...options,
+      stdin: 'RUN_TURN_HISTORY_FAIL\n/exit\n',
+    });
+    assert.equal(first.code, 0, first.stderr);
+    const id = first.stdout.match(/세션 ID: ([\w-]+)/)?.[1];
+    assert.ok(id, first.stdout);
+    assert.match(first.stdout, /실패 출력 \/checks failed turn 1/);
+
+    const continued = await runCli(['--continue'], { ...options, stdin: '/checks failed\n/exit\n' });
+    assert.equal(continued.code, 0, continued.stderr);
+    assert.match(continued.stdout, /턴 1 · 관찰된 명령 1개 · 성공 0 · 실패 1/);
+
+    const resumed = await runCli(['--resume', id, '--permission-mode', 'bypass'], {
+      ...options,
+      stdin: `/diff turn\n/checks failed turn 1\n/review turn 1\nRUN_BASH\n/checks turn 2\n/clear\n/checks turn 1\n/resume ${id}\n/checks turn 2\n/exit\n`,
+    });
+    assert.equal(resumed.code, 0, resumed.stderr);
+    assert.match(resumed.stdout, /턴 1 변경[\s\S]*\+history-patch/);
+    assert.match(resumed.stdout, /\[실패[^\]]*\] echo history-patch[^\n]*\n[\s\S]*history-failure/);
+    assert.match(resumed.stdout, /턴 2 · 관찰된 명령 1개 · 성공 1/);
+    assert.match(resumed.stdout, /해당 턴의 명령 결과 기록이 없어요[\s\S]*턴 2 · 관찰된 명령 1개 · 성공 1/);
+    const review = mock.log.find(entry => JSON.stringify(entry.body?.messages).includes('Recorded failed commands'));
+    assert.ok(review);
+    assert.match(JSON.stringify(review.body.messages), /\+history-patch/);
+    assert.match(JSON.stringify(review.body.messages), /"output\\+":.*history-failure/);
+    assert.deepEqual(review.body.tools ?? [], []);
+  } finally {
+    mock.server.closeAllConnections();
+    mock.server.close();
+    fs.rmSync(ws.base, { recursive: true, force: true });
+  }
+});

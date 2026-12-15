@@ -1,7 +1,37 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { oidcFederationProvider } from '@anthropic-ai/sdk/lib/credentials/oidc-federation';
+import type { AuthContext } from './auth.js';
 import { classifyApiError, type ClassifiedError } from './errors.js';
 
-export function apiClient(apiKey: string): Anthropic {
+export function apiClient(auth: string | AuthContext): Anthropic {
+  if (typeof auth !== 'string' && auth.mode === 'wif') {
+    if (process.env.ANTHROPIC_CUSTOM_HEADERS) {
+      throw new Error('WIF를 사용하려면 ANTHROPIC_CUSTOM_HEADERS를 해제하세요.');
+    }
+    const options = {
+      baseURL: 'https://api.anthropic.com',
+      logLevel: 'off',
+      openTelemetry: false,
+      maxRetries: 1,
+      timeout: 60_000,
+      fetch: ((input, init) => fetch(input, { ...init, redirect: 'error' })) satisfies typeof fetch,
+    } as const;
+    return new Anthropic({
+      ...options,
+      apiKey: null,
+      authToken: null,
+      credentials: oidcFederationProvider({
+        baseURL: options.baseURL,
+        fetch: options.fetch,
+        identityTokenProvider: auth.identity.getToken,
+        organizationId: auth.organizationId,
+        federationRuleId: auth.federationRuleId,
+        workspaceId: auth.workspaceId,
+        serviceAccountId: auth.serviceAccountId,
+      }),
+    });
+  }
+  const apiKey = typeof auth === 'string' ? auth : auth.apiKey;
   // 인증 수단을 API 키로 고정(authToken 은 명시적으로 비움)
   return new Anthropic({ apiKey, authToken: null, maxRetries: 1, timeout: 60_000 });
 }

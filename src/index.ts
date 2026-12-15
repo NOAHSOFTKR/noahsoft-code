@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import chalk from 'chalk';
 import { listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { AgentSession } from './agent.js';
-import { checkApiKey } from './auth.js';
+import { checkApiKey, loginGcp, openAgentFederation, resolveAuthMode, resolveWifAuth, type AuthContext, type AuthMode } from './auth.js';
 import {
   agentConfigDir,
   configPath,
@@ -26,13 +26,14 @@ import { ui } from './render.js';
 const VERSION = '0.1.0';
 
 const USAGE = `
-${chalk.bold('CVP CLI')} ${VERSION} — Claude Agent SDK 기반 터미널 에이전트 (Console API 키 전용)
+${chalk.bold('CVP CLI')} ${VERSION} — Claude Agent SDK 기반 터미널 에이전트
 
 ${chalk.bold('사용법')}
   cvp                              대화형 모드
   cvp -p "프롬프트"                단일 프롬프트 실행 후 종료
   cvp models [--verify]            조회 가능한 모델 목록 (--verify: 실제 호출로 권한 검증)
   cvp verify [model-id]            API 키·조직·모델 접근 검증
+  cvp auth login | refresh | status | verify [model-id]
   cvp sessions                     저장된 세션 목록
   cvp profile save <name>           현재 실행 설정 저장 (같은 이름은 갱신)
   cvp profile list | show <name> | delete <name>
@@ -43,6 +44,7 @@ ${chalk.bold('사용법')}
 
 ${chalk.bold('옵션')}
   -m, --model <id>       사용할 모델 (CVP_MODEL / config 보다 우선)
+      --auth <mode>     api-key | wif (CVP_AUTH_MODE / config authMode)
       --subagent-tools  spawn_agent/send_message/wait_agent 제공 (결과에 남은 세션 예산 표시)
       --effort <level>  추론 노력: low | medium | high | xhigh | max (CVP_EFFORT / config 보다 우선)
   -r, --resume <id>      세션 재개
@@ -88,12 +90,26 @@ function requireModel(cfg: ResolvedConfig): string {
   return cfg.model;
 }
 
-async function cmdModels(verify: boolean, yes: boolean, cfg: ResolvedConfig): Promise<void> {
-  const client = apiClient(requireKey());
+function requireAuth(mode: AuthMode, expectedOrgId?: string): AuthContext {
+  if (mode === 'api-key') return { mode, apiKey: requireKey() };
+  const auth = resolveWifAuth();
+  if (expectedOrgId && expectedOrgId.toLowerCase() !== auth.organizationId.toLowerCase()) {
+    fail('설정한 WIF 조직이 CVP 기대 조직과 다릅니다.', 4);
+  }
+  return auth;
+}
+
+function wifStatus(auth: Extract<AuthContext, { mode: 'wif' }>): string {
+  return `WIF config | provider=${auth.identity.provider} | org=${auth.organizationId} | rule=${auth.federationRuleId} | workspace=${auth.workspaceId ?? '-'}`;
+}
+
+async function cmdModels(verify: boolean, yes: boolean, cfg: ResolvedConfig, mode: AuthMode): Promise<void> {
+  const client = apiClient(requireAuth(mode, cfg.expectedOrgId));
   let models;
   try {
     models = await listModels(client);
   } catch (err) {
+    if (mode === 'wif') fail('WIF 모델 목록 조회에 실패했습니다. JWT를 갱신하고 federation 설정을 확인하세요.', 3);
     const { classifyApiError } = await import('./errors.js');
     const e = classifyApiError(err);
     fail(`모델 목록 조회 실패 [${e.category}]: ${e.message}\n  → ${e.hint}`);
@@ -116,11 +132,37 @@ async function cmdModels(verify: boolean, yes: boolean, cfg: ResolvedConfig): Pr
   for (const m of models) {
     const r = await probeModel(client, m.id);
     const status = r.ok ? ui.ok('✔ 사용 가능') : ui.err(`✖ ${r.error!.category}${r.error!.status ? ` (${r.error!.status})` : ''}`);
-    process.stdout.write(`  ${m.id.padEnd(30)} ${status}${r.ok ? '' : ui.dim(`  ${r.error!.message.slice(0, 100)}`)}\n`);
+    process.stdout.write(`  ${m.id.padEnd(30)} ${status}${r.ok || mode === 'wif' ? '' : ui.dim(`  ${r.error!.message.slice(0, 100)}`)}\n`);
   }
 }
 
-async function cmdVerify(modelArg: string | undefined, cfg: ResolvedConfig): Promise<void> {
+async function cmdVerify(modelArg: string | undefined, cfg: ResolvedConfig, mode: AuthMode, probe = true): Promise<void> {
+  if (mode === 'wif') {
+    const auth = resolveWifAuth();
+    process.stdout.write(wifStatus(auth) + '\n');
+    if (cfg.expectedOrgId && cfg.expectedOrgId.toLowerCase() !== auth.organizationId.toLowerCase()) {
+      fail('설정한 WIF 조직이 CVP 기대 조직과 다릅니다.', 4);
+    }
+    const client = apiClient(auth);
+    const online = await checkKeyOnline(client);
+    if (!online.ok) {
+      const guidance = auth.identity.provider === 'gcp'
+        ? 'cvp auth login으로 다시 로그인하거나 GCP IAM 권한과 Anthropic federation 설정을 확인하세요.'
+        : 'JWT를 갱신하고 federation 설정을 확인하세요.';
+      fail(`WIF 인증 확인에 실패했습니다. ${guidance}`, 3);
+    }
+    if (online.organizationId && online.organizationId.toLowerCase() !== auth.organizationId.toLowerCase()) {
+      fail('Claude API 응답의 조직이 설정한 WIF 조직과 다릅니다.', 4);
+    }
+    process.stdout.write(`WIF 인증 확인. 조회 가능 모델 ${online.modelCount}개\n`);
+    const model = modelArg ?? cfg.model;
+    if (probe && model) {
+      const result = await probeModel(client, model);
+      if (!result.ok) fail(`WIF 모델 호출 실패 [${result.error?.category}]`, 5);
+      process.stdout.write(`${model} 호출 성공\n`);
+    }
+    return;
+  }
   const key = process.env.ANTHROPIC_API_KEY;
   const c = checkApiKey(key);
   process.stdout.write(chalk.bold('1) API 키 형식\n'));
@@ -311,6 +353,7 @@ async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      auth: { type: 'string' },
       print: { type: 'string', short: 'p' },
       model: { type: 'string', short: 'm' },
       effort: { type: 'string' },
@@ -349,10 +392,6 @@ async function main(): Promise<void> {
     process.stderr.write(ui.warn(`⚠ 작업 폴더 .env의 다음 항목은 보안상 적용하지 않았습니다: ${dotenv.ignored.slice(0, 12).map(name => name.replace(/[^\w.-]/g, '?')).join(', ')}${dotenv.ignored.length > 12 ? ' …' : ''}\n`) +
       ui.dim(`  .env에서는 ${DOTENV_ALLOWED.join(', ')}만 읽습니다. 나머지는 셸 환경변수나 cvp config로 설정하세요.\n`));
   }
-  // Agent SDK의 세션 함수(listSessions 등)가 CLI 전용 설정 디렉터리를 보도록 설정
-  process.env.CLAUDE_CONFIG_DIR = agentConfigDir();
-  fs.mkdirSync(agentConfigDir(), { recursive: true });
-
   let budget: number | undefined;
   if (values.budget !== undefined) {
     budget = Number(values.budget);
@@ -367,12 +406,31 @@ async function main(): Promise<void> {
     fail((err as Error).message);
   }
 
+  const mode = resolveAuthMode(values.auth, loadFileConfig().authMode);
+  // Agent SDK session functions must use the directory for the selected authentication mode.
+  process.env.CLAUDE_CONFIG_DIR = agentConfigDir(mode === 'wif');
+  fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
   const [cmd, ...rest] = runningProfile ? [] : positionals;
   switch (cmd) {
     case 'models':
-      return cmdModels(!!values.verify, !!values.yes, cfg);
+      return cmdModels(!!values.verify, !!values.yes, cfg, mode);
     case 'verify':
-      return cmdVerify(rest[0], cfg);
+      return cmdVerify(rest[0], cfg, mode);
+    case 'auth':
+      if (rest[0] === 'verify' && rest.length <= 2) return cmdVerify(rest[1], cfg, mode);
+      if ((rest[0] === 'login' || rest[0] === 'refresh') && rest.length === 1) {
+        const auth = requireAuth('wif', cfg.expectedOrgId);
+        if (auth.mode !== 'wif' || auth.identity.provider !== 'gcp') {
+          fail('이 명령은 CVP_WIF_PROVIDER=gcp에서 사용할 수 있습니다.', 2);
+        }
+        if (rest[0] === 'login') await loginGcp();
+        return cmdVerify(undefined, cfg, 'wif', false);
+      }
+      if (rest[0] === 'status' && rest.length === 1) {
+        process.stdout.write(mode === 'wif' ? wifStatus(resolveWifAuth()) + '\n' : `api-key | ${checkApiKey(process.env.ANTHROPIC_API_KEY).kind}\n`);
+        return;
+      }
+      fail('사용법: cvp auth login | refresh | status | verify [model-id]', 2);
     case 'sessions':
       return cmdSessions(cfg);
     case 'profile': {
@@ -394,16 +452,28 @@ async function main(): Promise<void> {
   if (cfg.permissionMode === 'fullbypass' && !cfg.supervised) fail('fullbypass는 24시간 감독 확인이 필요합니다. --supervised를 명시하세요.');
 
   if (values.print !== undefined) {
+    if (mode === 'wif') fail('WIF는 대화형 세션에서 사용할 수 있습니다.', 3);
     let prompt = values.print;
     if (!prompt.trim() && !process.stdin.isTTY) prompt = fs.readFileSync(0, 'utf8');
     if (!prompt.trim()) fail('프롬프트가 비어 있습니다.');
     return cmdPrint(prompt, cfg, { resume: values.resume, continueLast: values.continue, raw: !!values.raw, json: !!values.json });
   }
 
-  const apiKey = requireKey();
+  const auth = requireAuth(mode, cfg.expectedOrgId);
   const model = requireModel(cfg);
   const { runRepl } = await import('./repl.js');
-  await runRepl({ apiKey, cfg, model, resume: values.resume, continueLast: values.continue, raw: !!values.raw });
+  const options = { cfg, model, resume: values.resume, continueLast: values.continue, raw: !!values.raw };
+  if (auth.mode === 'wif') {
+    if (auth.identity.provider !== 'gcp') fail('대화형 WIF는 CVP_WIF_PROVIDER=gcp에서 사용할 수 있습니다.', 3);
+    const federation = await openAgentFederation(auth, message => process.stderr.write(ui.warn(`\n${message}\n`)));
+    try {
+      await runRepl({ ...options, wif: auth, federation: federation.env });
+    } finally {
+      await federation.close();
+    }
+  } else {
+    await runRepl({ ...options, apiKey: auth.apiKey });
+  }
   process.exit(0);
 }
 

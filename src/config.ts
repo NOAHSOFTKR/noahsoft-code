@@ -20,8 +20,8 @@ export function configPath(): string {
  * Agent SDK(Claude Code 런타임)가 사용할 격리된 설정 디렉터리.
  * 사용자의 ~/.claude(구독 로그인 자격 증명, 설정, 훅)를 읽지 않도록 분리한다.
  */
-export function agentConfigDir(): string {
-  return path.join(cvpHome(), 'agent');
+export function agentConfigDir(wif = false): string {
+  return path.join(cvpHome(), wif ? 'agent-wif' : 'agent');
 }
 
 export type InputAction = 'newline' | 'queue' | 'interrupt' | 'steer';
@@ -74,6 +74,7 @@ function parseInterruptKey(value: unknown): InterruptKey {
 }
 
 export interface FileConfig {
+  authMode?: import('./auth.js').AuthMode;
   workspaceMode?: boolean;
   /** 키 배치 기본값. legacy는 이전 배치(Enter=줄바꿈)를 복구한다. */
   keymap?: Keymap;
@@ -125,6 +126,7 @@ const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mo
   sandbox: 'boolean',
   additionalDirectories: 'list',
   expectedOrgId: 'string',
+  authMode: 'string',
   permissionMode: 'mode',
 };
 /** `cvp config set` 에서 쓰는 별칭 */
@@ -155,6 +157,9 @@ export function setConfigValue(rawKey: string, rawValue: string): { key: string;
   const kind = CONFIG_KEYS[key];
   if (!kind) {
     throw new Error(`알 수 없는 설정 키: ${rawKey} (사용 가능: ${Object.keys(CONFIG_KEYS).join(', ')})`);
+  }
+  if (key === 'authMode' && rawValue !== 'api-key' && rawValue !== 'wif') {
+    throw new Error('authMode에는 api-key 또는 wif가 필요합니다.');
   }
   let value: unknown;
   switch (kind) {

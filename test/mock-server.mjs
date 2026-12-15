@@ -141,6 +141,9 @@ export function startMock({ inputTokens = 1000, outputTokens = 50, deniedModels 
         if (lastText.includes('ECHO_KEY')) {
           return sse(res, [start, ...tool('Bash', { command: 'echo KEYPROBE=${ANTHROPIC_API_KEY:-none}', description: 'credential probe' }), ...end('tool_use')]);
         }
+        if (lastText.includes('RUN_TURN_HISTORY_FAIL')) {
+          return sse(res, [start, ...tool('Bash', { command: 'echo history-patch > history.txt; echo history-failure; exit 7', description: 'Local turn history test' }), ...end('tool_use')]);
+        }
         if (lastText.includes('RUN_COMMAND_EVIDENCE_FAIL')) {
           return sse(res, [start, ...tool('Bash', { command: 'echo test-failed; exit 7', description: 'Local command evidence test' }), ...end('tool_use')]);
         }

@@ -50,7 +50,8 @@ export interface AgentSessionOptions {
   /** 서브에이전트 턴 한도(0=없음)와 무응답 한도(초, 0=끔). 생략하면 기본값. */
   subagentMaxTurns?: number;
   subagentIdleSeconds?: number;
-  apiKey: string;
+  apiKey?: string;
+  federation?: Record<string, string>;
   model: string;
   effort?: Options['effort'];
   subagentTools?: boolean;
@@ -164,7 +165,7 @@ export class AgentSession {
   constructor(private o: AgentSessionOptions) {
     const emit = o.out ?? ((s: string) => process.stdout.write(s));
     // 모델이 키를 그대로 되풀이해도 화면과 기록에는 가린 값만 남긴다(한 번에 출력되는 범위 안에서).
-    this.out = (s) => { emit(s.includes(o.apiKey) ? redactSecrets(s, o.apiKey) : s); };
+    this.out = (s) => emit(o.federation || (o.apiKey && s.includes(o.apiKey)) ? redactSecrets(s, o.apiKey) : s);
     this.spinner = new Spinner(o.out ? { isTTY: false } as NodeJS.WriteStream : process.stdout);
     this.md = new MarkdownStream(this.out, o.raw);
     this.activeModel = o.model;
@@ -181,7 +182,7 @@ export class AgentSession {
     if (o.reviewOnly) {
       return {
         model: o.model, effort: o.effort, cwd: o.cwd,
-        env: { ...buildAgentEnv(o.apiKey), ENABLE_TOOL_SEARCH: 'false' },
+        env: { ...buildAgentEnv(o.apiKey, o.federation), ENABLE_TOOL_SEARCH: 'false' },
         tools: [], strictMcpConfig: true, mcpServers: {}, settingSources: [], persistSession: false,
         canUseTool: async () => ({ behavior: 'deny', message: 'Patch review has no tools.' }),
         systemPrompt: 'Review only the supplied patch. Respond in the language used by the user interface.',
@@ -189,7 +190,7 @@ export class AgentSession {
         includePartialMessages: true,
       };
     }
-    this.agentTools ??= new AgentTools({ apiKey: o.apiKey, cwd: o.cwd, guard: o.guard, model: () => this.activeModel, effort: o.effort, tracker: o.tracker,
+    this.agentTools ??= new AgentTools({ apiKey: o.apiKey, federation: o.federation, cwd: o.cwd, guard: o.guard, model: () => this.activeModel, effort: o.effort, tracker: o.tracker,
       permState: o.permState, queue: this.permissionQueue, ask: o.ask, sandbox: o.sandbox,
       beforePrompt: () => { this.spinner.stop(); this.md.flush(); }, write: this.out,
       agentsEnabled: !!o.subagentTools, maxTurns: o.subagentMaxTurns, idleMs: o.subagentIdleSeconds === undefined ? undefined : o.subagentIdleSeconds * 1000, tasks: this.backgroundTasks, todos: this.todos,
@@ -199,7 +200,7 @@ export class AgentSession {
       model: o.model,
       effort: o.effort,
       cwd: o.cwd,
-      env: { ...buildAgentEnv(o.apiKey), ENABLE_TOOL_SEARCH: 'false' },
+      env: { ...buildAgentEnv(o.apiKey, o.federation), ENABLE_TOOL_SEARCH: 'false' },
       resume: o.resume,
       continue: o.continueLast && !o.resume ? true : undefined,
       tools: o.subagentTools ? enabledTools().filter((name) => name !== 'Agent') : enabledTools(),
@@ -479,9 +480,8 @@ export class AgentSession {
       this.tools = msg.tools ?? [];
       this.o.tracker.bindSession(msg.session_id);
       if (!this.o.reviewOnly) this.todos.bind(msg.session_id);
-      if (msg.apiKeySource !== 'ANTHROPIC_API_KEY') {
-        // Console API 키 이외의 인증(구독 OAuth 등)이 쓰이는 것을 막는다
-        this.dead = `인증 출처가 ANTHROPIC_API_KEY 가 아닙니다(apiKeySource=${msg.apiKeySource}). 안전을 위해 중단합니다.`;
+      if (msg.apiKeySource !== (this.o.federation ? 'none' : 'ANTHROPIC_API_KEY')) {
+        this.dead = `설정된 인증 방식과 SDK 인증 출처가 일치하지 않습니다(apiKeySource=${msg.apiKeySource}).`;
         this.out(ui.err(`\n✖ ${this.dead}\n`));
         void this.q?.interrupt().catch(() => undefined);
         this.input.close();
