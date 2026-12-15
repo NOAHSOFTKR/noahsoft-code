@@ -18,7 +18,7 @@
 | 채널 프레임 | `hs1`/`hs2`(세션 핸드셰이크), `pair1`/`pair2`(페어링), `msg`(암호문), `err` | Relay는 형식만, `msg` 내용은 못 봄 |
 | 애플리케이션 메시지 | `req`/`res`/`event` (복호화 후) | 기기와 호스트만 |
 
-모든 입력은 zod `strictObject` 스키마로 검증해요. 모르는 필드, 길이 초과, 모르는 메서드는 거부해요(`bad_request`, `unknown_method`). 프레임 최대 1.5M자, 프롬프트 최대 100,000자예요.
+모든 입력은 zod `strictObject` 스키마로 검증해요. 모르는 필드, 길이 초과, 모르는 메서드는 거부해요(`bad_request`, `unknown_method`). 프레임 최대 1.5M자, 프롬프트 최대 100,000자예요. 프롬프트·Steer 본문에는 탭·줄바꿈 외의 제어 문자를 넣을 수 없어요(터미널 입력 정리 과정에서 슬래시 명령으로 바뀌는 것을 막기 위함). 호스트가 보내는 메시지는 평문 1MB 이하로 제한하고, 넘는 응답은 `busy` 오류로, 넘는 이벤트는 같은 `seq`의 짧은 안내로 바꿔요.
 
 ## 2. Relay 연결
 
@@ -31,7 +31,7 @@
 3. `ready` 수신 뒤 `{"t":"frame","data":"<채널 프레임 JSON>"}`만 주고받아요. 호스트는 `to`(연결 ID)를 붙여 보내요.
 4. 호스트 전용: `register_device`(페어링 성공 후 기기 공개키 등록), `revoke_device`, `disconnect`.
 
-Relay는 연결 수(계정별·전체), 초당 메시지 수(토큰 버킷)를 제한하고 하트비트로 끊긴 연결을 정리해요. 공급자 자격 증명(Anthropic API Key, GCP WIF 관련 환경 변수 등)은 Relay 프로세스 시작 시 환경에서 제거돼요(`scrubProviderSecrets`).
+Relay는 연결 수(계정별·전체, 인증 전 연결 포함), 주소별 인증 전 연결 수, 초당 메시지 수(토큰 버킷), 계정당 호스트 수(기본 50), 호스트당 등록 기기 수(기본 200)를 제한하고 하트비트로 끊긴 연결을 정리해요. 계정 토큰에 만료 시각이 있으면 그 시각에 연결을 닫아요(호스트는 새 토큰으로 다시 연결). 공급자 자격 증명(Anthropic API Key, GCP WIF 관련 환경 변수 등)은 Relay 프로세스 시작 시 환경에서 제거돼요(`scrubProviderSecrets`).
 
 종료 코드: `4001` 인증 실패, `4002` 페어링 시간 초과, `4003` 호스트 연결 교체, `4004` 호스트가 연결 종료, `4005` 기기 폐기, `4006` 페어링 프레임 한도, `4008` 속도 제한.
 
@@ -102,8 +102,8 @@ https://<relay>/#pair=<base64url(JSON {v,r,h,n,c,f,x,t?})>
 | `session.tasks` / `session.task {taskId}` / `session.task.stop` | view/control | 서브에이전트·백그라운드 작업 |
 | `session.usage` | view | 토큰·예상 비용·예산 |
 | `session.diff` / `session.turns` | view | 현재 Git diff, 턴별 명령 결과·변경 파일·패치 |
-| `devices.list` / `devices.revoke {deviceId}` | admin | 기기 관리 |
-| `audit.tail {limit?}` | admin | 감사 로그 |
+| `devices.list` / `devices.revoke {deviceId}` | admin + 모든 세션 | 기기 관리 |
+| `audit.tail {limit?}` | admin + 모든 세션 | 감사 로그 |
 
 권한 검사 순서: 스키마 → 기기 capability → 세션 범위(grant.sessions) → 세션 정책(호스트 권한 상한). 실패한 요청과 상태를 바꾸는 요청은 감사 로그에 남아요.
 
@@ -115,7 +115,9 @@ https://<relay>/#pair=<base64url(JSON {v,r,h,n,c,f,x,t?})>
 ```
 
 - 세션마다 `epoch`(호스트 프로세스별 UUID)와 1부터 1씩 증가하는 `seq`가 있어요. 호스트는 최근 3,000개를 버퍼에 보관해요(텍스트 조각은 40ms 단위로 합침).
-- 재연결 시 클라이언트는 `session.subscribe {epoch, afterSeq}`를 보내요. 버퍼 안이면 빠진 이벤트를 순서대로 받고, 아니면 `gap: true`와 현재 스냅샷을 받아요(화면 재구성).
+- 재연결 시 클라이언트는 `session.subscribe {epoch, afterSeq}`를 보내요. 버퍼 안이면 빠진 이벤트를 순서대로 받고, 아니면 `gap: true`와 함께 버퍼의 가장 오래된 이벤트부터 받아요(화면 재구성).
+- 응답 하나에는 약 600KB까지만 담아요. 응답의 `seq`가 마지막으로 받은 이벤트보다 크면 클라이언트가 새 위치에서 다시 요청해 나머지를 받아요.
+- `device_revoked` 호스트 이벤트는 해당 기기 자신과 모든 세션 권한이 있는 관리 기기에만 보내요.
 - 실시간 이벤트에서 `seq`가 건너뛰면 클라이언트가 즉시 다시 구독해 빈틈을 채워요. 중복(`seq ≤ 마지막`)은 버려요.
 - 세션 이벤트 종류: `turn_start`, `text`, `tool_use`, `tool_result`, `turn_end`(비용·명령 수·실패 수·변경 파일 수), `notice`, `permission`, `approval_requested`, `approval_resolved`, `queue`, `state`, `steer`, `budget_exceeded`, `error`.
 
@@ -140,6 +142,8 @@ interface PermissionDecisionView {
   - 헤드리스 세션: 만료 = **거부**.
   - 터미널 연결 세션: 원격 쪽만 만료되고 터미널 프롬프트는 계속 응답을 받아요.
 - 연결 끊김·호스트 종료·긴급 중지·세션 종료 시 대기 승인은 **거부**돼요. 어떤 실패도 자동 허용으로 이어지지 않아요.
+- 터미널 연결 세션에서 원격 프롬프트는 터미널의 승인 질문에 절대 답하지 않아요. 파이프 모드에서도 원격 프롬프트는 별도 대기열에 있다가 메인 프롬프트에서만 처리돼요.
+- 긴급 중지는 터미널 연결 세션의 대기 요청도 취소해요.
 
 ## 7. 복구
 
@@ -147,6 +151,8 @@ interface PermissionDecisionView {
 - `cvp remote-control`은 헤드리스 세션을 `~/.cvp/remote/host-state.json`에 저장해요. 재시작하면 세션(대화 ID·대기열·권한 모드)을 복구하되:
   - 실행 중이던 턴과 명령은 **다시 실행하지 않아요**. `recoveryNote`로 알려요.
   - 대기열은 일시 정지 상태로 보존돼요. 사용자가 확인 후 재개해야 실행돼요.
+  - 턴을 시작하기 직전에 "실행 중" 상태를 즉시 저장해요. 저장에 실패하면 턴을 시작하지 않고 대기열을 멈춰요(복구 후 재실행 방지).
+  - 정상 종료 중에는 대기열의 다음 요청을 시작하지 않아요.
   - 권한 모드는 현재 호스트 상한을 넘으면 상한으로 낮춰요.
 - 런타임 상태(이벤트 버퍼, 대기 승인, 실행 중 작업)는 복구하지 않아요. 새 `epoch`로 시작하므로 클라이언트는 스냅샷을 다시 받아요.
 
@@ -163,3 +169,4 @@ interface PermissionDecisionView {
 | 권한 상승 | 모드는 낮추기만, 세션 생성 모드는 상한 이하, 슬래시 명령 금지, 원격 "항상 허용" 없음 |
 | 폐기된 기기 | 호스트·Relay 양쪽 등록 해제, 현재 연결 즉시 종료 |
 | 감사 회피 | 해시 체인 JSONL 감사 로그(`cvp remote audit verify`) |
+| Relay가 Web 코드를 제공 | 브라우저 기기는 Relay가 내려준 JS를 실행하므로, 악의적인 Relay 운영자는 브라우저 안에서 복호화된 내용에 접근할 수 있어요. 운영에서는 Web을 신뢰하는 별도 출처에서 제공하는 것을 권장해요(배포 가이드 참고). |

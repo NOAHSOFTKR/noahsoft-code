@@ -78,7 +78,8 @@ export type Capability = z.infer<typeof Capability>;
 export const PermissionModeName = z.enum(['default', 'acceptEdits', 'plan', 'bypass', 'fullbypass']);
 
 const sessionId = id;
-const text = z.string().min(1).max(MAX_PROMPT_CHARS);
+// Control characters (except tab/newline) are refused: terminal input sanitizing must not turn a prompt into a command.
+const text = z.string().min(1).max(MAX_PROMPT_CHARS).regex(/^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]*$/, '제어 문자는 보낼 수 없습니다.');
 
 /** Every remote method, its parameters and the capability it needs. */
 export const METHODS = {

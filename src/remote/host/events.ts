@@ -6,6 +6,21 @@ import type { SessionEvent, SessionEventEnvelope } from '../shared/protocol.js';
  * process), `seq` increases by one per event. Clients resume with (epoch, afterSeq); events
  * still in the buffer are replayed, otherwise the reply says `gap` and the client reloads state.
  */
+/** Replay responses stay well under one relay frame. */
+const REPLAY_BYTES = 600_000;
+
+function takeWithin(events: SessionEventEnvelope[], budget: number): SessionEventEnvelope[] {
+  const out: SessionEventEnvelope[] = [];
+  let used = 0;
+  for (const e of events) {
+    const size = Buffer.byteLength(JSON.stringify(e));
+    if (out.length && used + size > budget) break;
+    out.push(e);
+    used += size;
+  }
+  return out;
+}
+
 export class EventLog {
   readonly epoch = randomUUID();
   private seqValue = 0;
@@ -57,9 +72,13 @@ export class EventLog {
     this.flushText();
     const first = this.buffer[0]?.seq ?? this.seqValue + 1;
     const resumable = epoch === this.epoch && afterSeq !== undefined && afterSeq <= this.seqValue && afterSeq >= first - 1;
-    const events = resumable ? this.buffer.filter(e => e.seq > afterSeq!) : this.buffer.slice(-limit);
-    // A gap means the client's position cannot be continued exactly (host restarted or buffer overflowed).
-    const gap = (afterSeq !== undefined && !resumable) || (resumable && events.length > limit);
-    return { epoch: this.epoch, seq: this.seqValue, gap, events: events.slice(-limit) };
+    // A gap means the client's position cannot be continued exactly (host restarted or buffer overflowed);
+    // the client then starts again from the oldest buffered event.
+    const gap = afterSeq !== undefined && !resumable;
+    const from = resumable ? afterSeq! : first - 1;
+    // Oldest missing events first, in pages that fit one frame. The client asks again from its
+    // new position while its seq is below `seq`.
+    const events = takeWithin(this.buffer.filter(e => e.seq > from).slice(0, limit), REPLAY_BYTES);
+    return { epoch: this.epoch, seq: this.seqValue, gap, events };
   }
 }

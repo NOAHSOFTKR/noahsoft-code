@@ -12,19 +12,38 @@ import { RemoteError } from './session.js';
 export const VERSION = '0.1.0';
 const DEDUPE_TTL_MS = 10 * 60_000;
 const REQUEST_SKEW_MS = 10 * 60_000;
+/** Largest plaintext message; its ciphertext (base64) must stay under the relay frame limit. */
+const MAX_MESSAGE_BYTES = 1_000_000;
 
 /** Request results shared by every connection of one device, so a retry after reconnect is not re-executed. */
+/** Request IDs answered recently, kept per device so one device cannot evict another's entries. */
 export class RequestCache {
-  private entries = new Map<string, { at: number; result: Promise<AppResponse> }>();
+  private devices = new Map<string, Map<string, { at: number; result: Promise<AppResponse> }>>();
+  private static readonly PER_DEVICE = 2000;
+
+  private bucket(key: string, create: boolean) {
+    const deviceId = key.slice(0, key.indexOf(':'));
+    let entries = this.devices.get(deviceId);
+    if (!entries && create) { entries = new Map(); this.devices.set(deviceId, entries); }
+    return entries;
+  }
+
   get(key: string): Promise<AppResponse> | undefined {
+    const entries = this.bucket(key, false);
+    if (!entries) return undefined;
     const now = Date.now();
-    for (const [k, v] of this.entries) { if (now - v.at > DEDUPE_TTL_MS) this.entries.delete(k); else break; }
-    return this.entries.get(key)?.result;
+    for (const [k, v] of entries) { if (now - v.at > DEDUPE_TTL_MS) entries.delete(k); else break; }
+    return entries.get(key)?.result;
   }
+
   set(key: string, result: Promise<AppResponse>) {
-    this.entries.set(key, { at: Date.now(), result });
-    while (this.entries.size > 5000) this.entries.delete(this.entries.keys().next().value!);
+    const entries = this.bucket(key, true)!;
+    entries.set(key, { at: Date.now(), result });
+    while (entries.size > RequestCache.PER_DEVICE) entries.delete(entries.keys().next().value!);
   }
+
+  /** Forget a revoked device. */
+  drop(deviceId: string) { this.devices.delete(deviceId); }
 }
 
 export interface ControllerDeps {
@@ -41,15 +60,31 @@ export class DeviceConnection {
   private readonly offHost: () => void;
   private helloDone = false;
 
-  constructor(private readonly deviceId: string, private readonly deps: ControllerDeps, private readonly send: (m: AppMessage) => void) {
+  constructor(private readonly deviceId: string, private readonly deps: ControllerDeps, private readonly rawSend: (m: AppMessage) => void) {
     this.offHost = deps.manager.onHostEvent(event => {
       const device = this.device();
       if (!device) return;
       if (event.kind === 'sessions') {
         this.send({ type: 'event', scope: 'host', ts: Date.now(), event: { kind: 'sessions', sessions: event.sessions.filter(s => this.canSee(device, s.sessionId)) } });
+      } else if (event.kind === 'device_revoked') {
+        // Other devices' ids are visible only to administrators with access to the whole host.
+        if (event.deviceId === device.deviceId || this.isHostAdmin(device)) this.send({ type: 'event', scope: 'host', ts: Date.now(), event });
       } else this.send({ type: 'event', scope: 'host', ts: Date.now(), event });
     });
   }
+
+  /**
+   * Every message must fit one relay frame after encryption (base64 adds a third). A response that
+   * does not fit becomes an error; a session event that does not fit keeps its seq as a short notice,
+   * so the client's ordering stays intact.
+   */
+  private send(m: AppMessage) {
+    if (Buffer.byteLength(JSON.stringify(m)) <= MAX_MESSAGE_BYTES) { this.rawSend(m); return; }
+    if (m.type === 'res') this.rawSend({ type: 'res', id: m.id, ok: false, error: { code: 'busy', message: '응답이 너무 커서 보낼 수 없습니다. 범위를 줄여 다시 요청하세요.' } });
+    else if (m.scope === 'session') this.rawSend({ ...m, event: { kind: 'notice', text: '(이벤트가 너무 커서 생략했어요. 호스트 터미널에서 확인하세요.)' } });
+  }
+
+  private isHostAdmin(device: DeviceRecord) { return device.grant.sessions === '*' && device.grant.capabilities.includes('admin'); }
 
   private device(): DeviceRecord | undefined { return this.deps.devices.get(this.deviceId); }
   private by(device: DeviceRecord) { return `device:${device.name}(${device.deviceId.slice(0, 8)})`; }
@@ -193,9 +228,16 @@ export class DeviceConnection {
       case 'session.usage': return m.get(p.sessionId).usage();
       case 'session.diff': return m.get(p.sessionId).diff();
       case 'session.turns': return m.get(p.sessionId).turns();
-      case 'devices.list': return this.deps.devices.list().map(d => ({ deviceId: d.deviceId, name: d.name, fingerprint: d.fingerprint, grant: d.grant, pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt, revokedAt: d.revokedAt, current: d.deviceId === device.deviceId }));
-      case 'devices.revoke': await this.deps.revokeDevice(p.deviceId, by); return { revoked: true };
-      case 'audit.tail': return m.audit.tail(p.limit ?? 100);
+      case 'devices.list':
+        if (!this.isHostAdmin(device)) throw new RemoteError('forbidden', '기기 관리는 모든 세션 권한이 있는 관리 기기만 할 수 있습니다.');
+        return this.deps.devices.list().map(d => ({ deviceId: d.deviceId, name: d.name, fingerprint: d.fingerprint, grant: d.grant, pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt, revokedAt: d.revokedAt, current: d.deviceId === device.deviceId }));
+      case 'devices.revoke':
+        if (!this.isHostAdmin(device)) throw new RemoteError('forbidden', '기기 관리는 모든 세션 권한이 있는 관리 기기만 할 수 있습니다.');
+        await this.deps.revokeDevice(p.deviceId, by); return { revoked: true };
+      case 'audit.tail':
+        // The audit log covers every session: only a host-wide administrator may read it.
+        if (!this.isHostAdmin(device)) throw new RemoteError('forbidden', '감사 로그는 모든 세션 권한이 있는 관리 기기만 볼 수 있습니다.');
+        return m.audit.tail(p.limit ?? 100);
     }
   }
 }

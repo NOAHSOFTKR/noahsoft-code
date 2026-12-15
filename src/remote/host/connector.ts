@@ -235,7 +235,10 @@ export class RemoteConnector {
       offers: () => this.offers.filter(o => !o.used && o.expiresAt > Date.now()),
     });
     const offer = r.offer as PairingOffer;
-    offer.used = true; // One-time: consumed before any await that could let a second attempt in.
+    // One-time: two attempts with the same code can both pass the checks above (they await);
+    // only the first to get here may use the offer.
+    if (offer.used || offer.expiresAt <= Date.now()) throw new ChannelError('pairing_used', '이미 사용했거나 만료된 페어링 링크입니다.');
+    offer.used = true;
     const fp = await fingerprint(r.devicePub);
     if (this.o.confirmPairing && !await this.o.confirmPairing({ name: r.name, fingerprint: fp })) {
       this.o.manager.audit.record('pairing.refused', { name: r.name, fingerprint: fp });
@@ -253,6 +256,7 @@ export class RemoteConnector {
 
   async revokeDevice(deviceId: string, by: string): Promise<void> {
     this.o.devices.revoke(deviceId);
+    this.cache.drop(deviceId);
     this.relaySend({ t: 'revoke_device', deviceId });
     for (const [connId, p] of this.peers) {
       if (p.deviceId === deviceId) { p.controller?.close(); p.channel?.close(); this.disconnect(connId); }

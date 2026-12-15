@@ -229,7 +229,9 @@ export class RemoteClient {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       this.open().catch((e: RemoteClientError) => {
-        if (['device_unknown', 'device_auth', 'unknown_device', 'unauthorized', 'forbidden'].includes(e.code)) { this.closed = true; this.setState('revoked', e.message); return; }
+        if (['device_unknown', 'device_auth', 'unknown_device', 'forbidden'].includes(e.code)) { this.closed = true; this.setState('revoked', e.message); return; }
+        // An expired or rejected account token needs a new sign-in, not endless retries.
+        if (e.code === 'unauthorized') { this.closed = true; this.setState('failed', '계정 인증이 만료되었거나 거부되었습니다. 다시 로그인하세요.'); return; }
         this.scheduleReconnect();
       });
     }, delay);
@@ -309,6 +311,8 @@ export class RemoteClient {
     sub.epoch = result.epoch;
     for (const e of result.events) this.applyEvent(e, true);
     if (sub.seq < result.seq && !result.events.length) sub.seq = result.seq;
+    // The host sends a bounded page; fetch the rest from the new position.
+    else if (sub.seq < result.seq && this.subs.get(sessionId) === sub) await this.resubscribe(sessionId, sub);
     return result;
   }
 

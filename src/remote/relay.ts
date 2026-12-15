@@ -46,6 +46,7 @@ interface Conn {
   account: AccountIdentity;
   hostId: string;
   deviceId?: string;
+  expiry?: NodeJS.Timeout;
   tokens: number;
   lastRefill: number;
   frames: number;
@@ -63,6 +64,11 @@ export interface RelayOptions {
   maxConnections?: number;
   /** Messages per second per connection (token bucket). */
   rateLimit?: number;
+  /** Unauthenticated sockets per remote address. */
+  maxPendingPerAddress?: number;
+  /** Registered devices (including revoked) per host, and hosts per account. */
+  maxDevicesPerHost?: number;
+  maxHostsPerAccount?: number;
   authTimeoutMs?: number;
   pairingTtlMs?: number;
   log?: (line: string) => void;
@@ -73,6 +79,8 @@ export class RelayServer {
   private readonly wss: WebSocketServer;
   private readonly conns = new Map<string, Conn>();
   private readonly hosts = new Map<string, Conn>();
+  private unauthenticated = 0;
+  private readonly pendingByIp = new Map<string, number>();
   private registry: Registry = { hosts: {}, devices: {} };
   readonly audit: AuditLog;
   private heartbeat?: NodeJS.Timeout;
@@ -95,7 +103,9 @@ export class RelayServer {
         socket.destroy();
         return;
       }
-      if (this.conns.size >= (o.maxConnections ?? 2000)) {
+      // Unauthenticated sockets count too, and one address may hold only a few of them.
+      const ip = req.socket.remoteAddress ?? '';
+      if (this.conns.size + this.unauthenticated >= (o.maxConnections ?? 2000) || (this.pendingByIp.get(ip) ?? 0) >= (o.maxPendingPerAddress ?? 20)) {
         socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
@@ -199,12 +209,27 @@ export class RelayServer {
 
   private accept(ws: WebSocket, req: http.IncomingMessage) {
     const remote = req.socket.remoteAddress;
+    const ip = remote ?? '';
+    let counted = true;
+    this.unauthenticated++;
+    this.pendingByIp.set(ip, (this.pendingByIp.get(ip) ?? 0) + 1);
+    const settle = () => {
+      if (!counted) return;
+      counted = false;
+      this.unauthenticated--;
+      const n = (this.pendingByIp.get(ip) ?? 1) - 1;
+      if (n > 0) this.pendingByIp.set(ip, n); else this.pendingByIp.delete(ip);
+    };
     let stage: 'auth' | 'challenge' | 'open' = 'auth';
     let pending: { auth: RelayAuth; account: AccountIdentity; nonce: string; device: DeviceRecord } | undefined;
     const authTimer = setTimeout(() => { if (stage !== 'open') this.reject(ws, 'auth_timeout', '인증 시간이 초과되었습니다.', remote); }, this.o.authTimeoutMs ?? 10_000);
     let conn: Conn | undefined;
 
-    ws.on('message', async (raw: RawData, isBinary: boolean) => {
+    ws.on('message', (raw: RawData, isBinary: boolean) => {
+      // Any failure (verifier, disk) rejects this connection instead of crashing the relay.
+      handle(raw, isBinary).then(() => { if (stage === 'open') settle(); }, () => this.reject(ws, 'internal', '처리 중 오류가 발생했습니다.', remote));
+    });
+    const handle = async (raw: RawData, isBinary: boolean) => {
       if (isBinary) return this.reject(ws, 'bad_message', '텍스트 메시지만 허용됩니다.', remote);
       let msg: unknown;
       try { msg = JSON.parse(raw.toString()); } catch { return this.reject(ws, 'bad_message', '메시지 형식이 올바르지 않습니다.', remote); }
@@ -224,7 +249,12 @@ export class RelayServer {
         if (auth.role === 'host') {
           if (auth.deviceId) return this.reject(ws, 'bad_auth', '호스트 연결에는 기기 ID를 쓸 수 없습니다.', remote);
           if (hostOwner && hostOwner.accountId !== account.accountId) return this.reject(ws, 'forbidden', '다른 계정에 등록된 호스트입니다.', remote);
-          if (!hostOwner) { this.registry.hosts[auth.hostId] = { accountId: account.accountId, firstSeen: new Date().toISOString() }; this.saveRegistry(); }
+          if (!hostOwner) {
+            const owned = Object.values(this.registry.hosts).filter(h => h.accountId === account.accountId).length;
+            if (owned >= (this.o.maxHostsPerAccount ?? 50)) return this.reject(ws, 'too_many', '계정당 호스트 수 한도를 넘었습니다.', remote);
+            this.registry.hosts[auth.hostId] = { accountId: account.accountId, firstSeen: new Date().toISOString() };
+            this.saveRegistry();
+          }
           conn = this.open(ws, auth, account);
           stage = 'open';
           clearTimeout(authTimer);
@@ -261,9 +291,10 @@ export class RelayServer {
         stage = 'open';
         clearTimeout(authTimer);
       }
-    });
+    };
     ws.on('pong', () => { if (conn) conn.alive = true; });
     ws.on('close', () => {
+      settle();
       clearTimeout(authTimer);
       if (conn) this.drop(conn);
     });
@@ -273,6 +304,11 @@ export class RelayServer {
   private open(ws: WebSocket, auth: RelayAuth, account: AccountIdentity): Conn {
     const c: Conn = { id: randomUUID(), ws, role: auth.role, account, hostId: auth.hostId, deviceId: auth.deviceId, tokens: this.burst(), lastRefill: Date.now(), frames: 0, alive: true };
     this.conns.set(c.id, c);
+    // An account token is valid for its lifetime only; the client reconnects with a fresh one.
+    if (account.expiresAt !== undefined) {
+      c.expiry = setTimeout(() => { this.send(c, { t: 'error', code: 'token_expired', message: '계정 토큰이 만료되었습니다.' }); ws.close(4001, 'token_expired'); }, Math.max(0, Math.min(account.expiresAt - Date.now(), 2 ** 31 - 1)));
+      c.expiry.unref();
+    }
     if (c.role === 'host') {
       const previous = this.hosts.get(c.hostId);
       this.hosts.set(c.hostId, c);
@@ -287,6 +323,7 @@ export class RelayServer {
   private drop(c: Conn) {
     if (!this.conns.delete(c.id)) return;
     clearTimeout(c.timer);
+    clearTimeout(c.expiry);
     this.audit.record('relay.disconnect', { conn: c.id, role: c.role, host: c.hostId, device: c.deviceId });
     if (c.role === 'host') {
       if (this.hosts.get(c.hostId) === c) {
@@ -311,6 +348,11 @@ export class RelayServer {
   }
 
   private onMessage(c: Conn, msg: unknown) {
+    try { this.route(c, msg); }
+    catch { this.send(c, { t: 'error', code: 'internal', message: '처리 중 오류가 발생했습니다.' }); }
+  }
+
+  private route(c: Conn, msg: unknown) {
     if (!this.allow(c)) { this.send(c, { t: 'error', code: 'rate_limited', message: '메시지가 너무 많습니다.' }); c.ws.close(4008, 'rate_limited'); return; }
     if (c.role === 'host') {
       const parsed = RelayFromHost.safeParse(msg);
@@ -333,6 +375,10 @@ export class RelayServer {
         case 'register_device': {
           const existing = this.registry.devices[m.deviceId];
           if (existing && (existing.accountId !== c.account.accountId || existing.hostId !== c.hostId)) return;
+          if (!existing && Object.values(this.registry.devices).filter(d => d.hostId === c.hostId).length >= (this.o.maxDevicesPerHost ?? 200)) {
+            this.send(c, { t: 'error', code: 'too_many', message: '호스트당 기기 수 한도를 넘었습니다.' });
+            return;
+          }
           this.registry.devices[m.deviceId] = { accountId: c.account.accountId, hostId: c.hostId, publicKey: m.publicKey, name: m.name, registeredAt: new Date().toISOString() };
           this.saveRegistry();
           this.audit.record('relay.device_registered', { host: c.hostId, device: m.deviceId });

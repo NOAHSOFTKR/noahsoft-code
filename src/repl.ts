@@ -368,11 +368,19 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     return sessions;
   };
 
+  // Pipe mode: remote prompts wait in their own FIFO that only the main prompt reads,
+  // so they can never answer an approval or other question asked on stdin.
+  const remoteLines: string[] = [];
+  let remoteDelivered: string | undefined;
   const submitRemote = (text: string) => {
     if (interactive) { interactive.enqueueRemote(text); return; }
-    // Pipe mode: a remote prompt waits for the main prompt and never answers an approval question.
-    if (atMainPrompt && waiters.length) waiters.shift()!(text);
-    else lines.push(text);
+    if (atMainPrompt && waiters.length === 1 && !lines.length) { remoteDelivered = text; waiters.shift()!(text); }
+    else remoteLines.push(text);
+  };
+  /** Emergency stop: drops prompts waiting in this terminal's queue. Returns how many were dropped. */
+  const dropQueued = () => {
+    if (interactive) return interactive.clearQueued();
+    return remoteLines.splice(0).length;
   };
 
   const commands: Record<string, (arg: string) => Promise<boolean | void>> = {
@@ -396,8 +404,9 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
           attached = new AttachedSession({
             title: `터미널 · ${cfg.cwd.split(/[\\/]/).pop() || cfg.cwd}`, cwd: cfg.cwd, apiKey: ctx.apiKey, ceiling: cfg.permissionMode, permState, broker: host.manager.broker,
             agent: () => session, tracker: () => tracker, submit: submitRemote,
-            queue: () => interactive ? interactive.queue : [...lines], turns: () => turnRecords,
+            queue: () => interactive ? interactive.queue : [...remoteLines, ...lines], turns: () => turnRecords,
             interrupt: () => interrupt(), onModeChange: () => announceMode(),
+            dropQueued: () => { const n = dropQueued(); if (n) write(ui.warn(`\n원격 긴급 중지: 대기 중이던 요청 ${n}개를 취소했어요.\n`)); return n; },
             audit: (event, fields) => host.manager.audit.record(event, fields),
           });
           host.manager.add(attached);
@@ -746,16 +755,24 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       await interruptPending;
       if (interactive?.closed) break;
       atMainPrompt = true;
-      let text = await readLine(mainPrompt());
+      let fromRemote = false;
+      let text: string | null;
+      if (!interactive && remoteLines.length) { text = remoteLines.shift()!; fromRemote = true; }
+      else {
+        text = await readLine(mainPrompt());
+        if (text !== null && remoteDelivered !== undefined && text === remoteDelivered) fromRemote = true;
+        remoteDelivered = undefined;
+      }
       atMainPrompt = false;
       if (text === null) break;
-      while (!interactive && text.endsWith('\\')) {
+      while (!interactive && !fromRemote && text.endsWith('\\')) {
         const more = await readLine(chalk.dim('… '));
         if (more === null) break;
         text = text.slice(0, -1) + '\n' + more;
       }
       const trimmed = text.trim();
       if (!trimmed) continue;
+      if (fromRemote && trimmed.startsWith('/')) continue; // Validated on receipt; never run a remote command.
       if (trimmed.startsWith('/')) {
         const [name, ...rest] = trimmed.slice(1).split(/\s+/);
         const command = name.toLowerCase();

@@ -18,6 +18,7 @@ const { RelayServer } = await import('../dist/remote/relay.js');
 const { DevAccountAuth, NsAccountVerifier, createRelayVerifier, assertDevelopmentAllowed } = await import('../dist/remote/account.js');
 const { RemoteHost, AuthMonitor } = await import('../dist/remote/host/index.js');
 const { ApprovalBroker } = await import('../dist/remote/host/approvals.js');
+const { remotePromptText } = await import('../dist/remote/host/session.js');
 const { RemoteClient, pairDevice, parsePairingLink } = await import('../dist/remote/shared/client.js');
 const { generateIdentity, aesKey } = await import('../dist/remote/shared/crypto.js');
 const { SecureChannel } = await import('../dist/remote/shared/channel.js');
@@ -490,4 +491,53 @@ test('Relay: 공급자 자격 증명 환경 변수 제거, 다른 Origin의 웹�
   assert.equal(status, 403);
   const res = await fetch(`${url}/healthz`);
   assert.equal(res.status, 200);
+});
+
+test('보안 리뷰 회귀: 제어 문자 슬래시 우회, 동시 페어링, 관리 권한 범위', async () => {
+  // Terminal sanitizing removes control characters; the check must see the same text.
+  for (const t of ['\x01/mode bypass', '\u001b[0m/budget 99', '\x7f/config', '  \t/remote stop']) {
+    assert.throws(() => remotePromptText(t), (e) => e.code === 'policy' || e.code === 'bad_request', JSON.stringify(t));
+  }
+  assert.equal(remotePromptText('line one\n/not a command at start'), 'line one\n/not a command at start');
+
+  const { url } = await startRelay();
+  const { host } = await startHost(url);
+  const s1 = host.manager.create({ title: 'one', by: 'host' });
+  const ctl = await pairAndConnect(host);
+  await assert.rejects(ctl.client.request('session.prompt', { sessionId: s1.id, text: '\x01/mode bypass' }), (e) => e.code === 'bad_request');
+  const steer = await ctl.client.request('session.steer', { sessionId: s1.id, text: '/mode bypass' });
+  assert.equal(steer.accepted, false);
+
+  // The same one-time link used twice at once pairs exactly one device.
+  const offer = await host.pair();
+  const link = parsePairingLink(offer.url);
+  const results = await Promise.allSettled([1, 2, 3].map(async () => pairDevice({ link, identity: await generateIdentity(false), name: 'race', socket, timeoutMs: 5000 })));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+
+  // An admin limited to some sessions cannot read the host-wide audit log or manage devices.
+  const limited = await pairAndConnect(host, { grant: { capabilities: ['view', 'admin'], sessions: [s1.id] }, name: 'limited-admin' });
+  await assert.rejects(limited.client.request('audit.tail', {}), (e) => e.code === 'forbidden');
+  await assert.rejects(limited.client.request('devices.list', {}), (e) => e.code === 'forbidden');
+  // Other devices' revocations are not announced to it.
+  await host.connector.revokeDevice(ctl.creds.deviceId, 'test');
+  await new Promise(r => setTimeout(r, 300));
+  assert.ok(!limited.hostEvents.some(e => e.kind === 'device_revoked'));
+});
+
+test('큰 이벤트 기록은 프레임 한도 안에서 나눠 받고, 너무 큰 응답은 연결을 끊지 않음', async () => {
+  const { url } = await startRelay();
+  const { host } = await startHost(url);
+  const s = host.manager.create({ title: 'big', by: 'host' });
+  for (let i = 0; i < 150; i++) s.log.push({ kind: 'notice', text: `n${i} ${'x'.repeat(10_000)}` });
+  const { client, events } = await pairAndConnect(host);
+  await client.subscribe(s.id);
+  await waitFor(() => events.filter(e => e.event.kind === 'notice').length >= 150, 8000, 'all pages');
+  const seqs = events.filter(e => e.sessionId === s.id).map(e => e.seq);
+  for (let i = 1; i < seqs.length; i++) assert.equal(seqs[i], seqs[i - 1] + 1);
+
+  // Reconnect after more large events: the missing ones arrive in pages too.
+  client.dropConnection();
+  for (let i = 0; i < 100; i++) s.log.push({ kind: 'notice', text: `m${i} ${'y'.repeat(10_000)}` });
+  await waitFor(() => events.filter(e => e.event.kind === 'notice').length >= 250, 10_000, 'missed pages');
+  assert.equal(client.state, 'online');
 });

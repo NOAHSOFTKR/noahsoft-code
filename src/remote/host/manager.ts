@@ -121,6 +121,7 @@ export class SessionManager {
       title: p.title, cfg: this.o.cfg, auth: this.o.auth, model: p.model ?? this.o.model, mode: p.mode, ceiling: this.ceiling,
       supervised: this.o.cfg.supervised, broker: this.broker, restored: p.restored, createAgent: this.o.createAgent,
       onChange: () => this.scheduleSave(),
+      persistNow: this.o.persist ? () => this.saveNow() : undefined,
       audit: (event: string, fields: Record<string, unknown>) => this.audit.record(event, fields),
     };
   }
@@ -193,10 +194,11 @@ export class SessionManager {
     this.saveTimer.unref();
   }
 
-  saveNow() {
-    if (!this.o.persist) return;
+  saveNow(): boolean {
+    if (!this.o.persist) return true;
     const sessions = this.all().filter((s): s is HeadlessSession => s instanceof HeadlessSession).map(s => s.persisted());
-    try { writePrivateJson(this.stateFile(), { version: 1, sessions }); } catch { this.o.log?.('호스트 상태를 저장하지 못했습니다.'); }
+    try { writePrivateJson(this.stateFile(), { version: 1, sessions }); return true; }
+    catch { this.o.log?.('호스트 상태를 저장하지 못했습니다.'); this.audit.record('host.state_save_failed', {}); return false; }
   }
 
   async close() {
@@ -206,6 +208,7 @@ export class SessionManager {
     this.saveTimer = undefined;
     // Persist before closing so a clean shutdown is not reported as an interruption.
     const closing = this.all();
+    for (const s of closing) if (s instanceof HeadlessSession) s.beginShutdown();
     this.broker.denyAll('host_shutdown');
     // Attached terminal sessions belong to the REPL and keep running.
     await Promise.allSettled(closing.filter(s => s.kind === 'headless').map(s => s.interrupt('host_shutdown')));

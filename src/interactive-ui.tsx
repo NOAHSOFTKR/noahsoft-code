@@ -625,6 +625,16 @@ export class InteractiveInput extends EventEmitter {
     this.changed();
   }
 
+  /** Emergency stop: removes every queued request. Returns how many were removed. */
+  clearQueued(): number {
+    const removed = this.pendingQueue.splice(0);
+    // A request being edited is outside the queue; it goes back at the front when the edit ends.
+    if (this.queueEdit) this.queueEdit.index = 0;
+    for (const entry of removed) this.displayTranscript.updateRequest(entry.id, '긴급 중지로 취소됨');
+    if (removed.length) { this.queueRevision++; this.changed(); }
+    return removed.length;
+  }
+
   /** Prompt from a remote device: enters the same FIFO as a local submission (never answers a question). */
   enqueueRemote(text: string) {
     if (this.closed) return;

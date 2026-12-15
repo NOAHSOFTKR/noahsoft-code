@@ -18,6 +18,22 @@ export class RemoteError extends Error {
   constructor(readonly code: import('../shared/protocol.js').ErrorCode, message: string) { super(message); }
 }
 
+/**
+ * Normalizes remote prompt text the same way the terminal input does (VT sequences and control
+ * characters removed) and refuses anything that would run as a slash command after that.
+ */
+export function remotePromptText(text: string, kind: 'prompt' | 'steer' = 'prompt'): string {
+  const value = stripVTControlCharacters(text).replace(/\r\n|\r/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim();
+  if (!value) throw new RemoteError('bad_request', '빈 프롬프트입니다.');
+  if (value.startsWith('/')) throw new RemoteError('policy', kind === 'steer' ? 'Steer에는 일반 프롬프트만 보낼 수 있습니다.' : '원격에서는 슬래시 명령을 실행할 수 없습니다.');
+  return value;
+}
+
+/** Queue entries as sent to devices: long prompts are shortened for display. */
+export function queueForView(queue: readonly QueueEntryView[]): QueueEntryView[] {
+  return queue.map(q => q.text.length > 2000 ? { ...q, text: `${q.text.slice(0, 2000)}…` } : { ...q });
+}
+
 export interface TurnSummary { turnNumber: number; commands: CommandEvidence[]; changedFiles: string[]; patch?: string; limited?: boolean }
 
 export interface RemoteSession {
@@ -119,6 +135,8 @@ export interface HeadlessSessionOptions {
   broker: ApprovalBroker;
   restored?: PersistedSession;
   onChange: () => void;
+  /** Saves host state now; false when it could not be written. */
+  persistNow?: () => boolean;
   audit: (event: string, fields: Record<string, unknown>) => void;
   /** Test hook: replace AgentSession construction. */
   createAgent?: (options: ConstructorParameters<typeof AgentSession>[0]) => AgentSession;
@@ -143,6 +161,7 @@ export class HeadlessSession implements RemoteSession {
   private lastActivityAt: number;
   private recoveryNote?: string;
   private budgetExceeded = false;
+  private shuttingDown = false;
   private turnRecords = new Map<number, TurnRecord>();
   private turnNumber = 0;
   private history?: TurnHistory;
@@ -182,7 +201,7 @@ export class HeadlessSession implements RemoteSession {
 
   private emit(event: SessionEvent) { this.log.push(event); }
   private changed() { this.lastActivityAt = Date.now(); this.emit({ kind: 'state', session: this.view() }); this.o.onChange(); }
-  private queueChanged() { this.emit({ kind: 'queue', queue: [...this.queue], paused: this.paused }); this.changed(); }
+  private queueChanged() { this.emit({ kind: 'queue', queue: queueForView(this.queue), paused: this.paused }); this.changed(); }
 
   status(): SessionStatus {
     if (this.closed) return 'stopped';
@@ -236,10 +255,8 @@ export class HeadlessSession implements RemoteSession {
 
   prompt(text: string, by: string): QueueEntryView {
     if (this.closed) throw new RemoteError('conflict', '종료된 세션입니다.');
-    const value = text.trim();
-    if (!value) throw new RemoteError('bad_request', '빈 프롬프트입니다.');
     // Slash commands could change modes or budgets: they stay local-only.
-    if (value.startsWith('/')) throw new RemoteError('policy', '원격에서는 슬래시 명령을 실행할 수 없습니다.');
+    const value = remotePromptText(text);
     if (this.queue.length >= MAX_QUEUE) throw new RemoteError('busy', '대기열이 가득 찼습니다.');
     const entry: QueueEntryView = { id: randomUUID(), text: value, source: 'remote', by, at: Date.now() };
     this.queue.push(entry);
@@ -250,16 +267,29 @@ export class HeadlessSession implements RemoteSession {
   }
 
   private pump() {
-    if (this.running || this.paused || this.closed || !this.queue.length) return;
+    if (this.running || this.paused || this.closed || this.shuttingDown || !this.queue.length) return;
     const entry = this.queue.shift()!;
     this.running = true;
     this.queueChanged();
+    // Record "running" durably before the turn starts, so a crash can never make it look queued
+    // (and so re-run) after a restart. If that cannot be saved, the turn does not start.
+    if (this.o.persistNow && !this.o.persistNow()) {
+      this.running = false;
+      this.queue.unshift(entry);
+      this.paused = true;
+      this.emit({ kind: 'error', message: '호스트 상태를 저장할 수 없어 요청을 시작하지 않았습니다. 디스크 공간·권한을 확인한 뒤 대기열을 재개하세요.' });
+      this.queueChanged();
+      return;
+    }
     void this.runTurn(entry).finally(() => {
       this.running = false;
-      this.changed();
-      this.pump();
+      try { this.changed(); this.pump(); }
+      catch (error) { this.o.audit('session.pump_failed', { session: this.id, error: error instanceof Error ? error.message : String(error) }); }
     });
   }
+
+  /** Host shutdown: no further queued prompt may start. The queue itself is kept as it is. */
+  beginShutdown() { this.shuttingDown = true; }
 
   private async runTurn(entry: QueueEntryView) {
     const turnId = entry.id;
@@ -310,8 +340,8 @@ export class HeadlessSession implements RemoteSession {
 
   steer(text: string, by: string) {
     const agent = this.agent;
-    const value = text.trim();
-    if (value.startsWith('/')) return { accepted: false, reason: 'Steer에는 일반 프롬프트만 보낼 수 있습니다.' };
+    let value: string;
+    try { value = remotePromptText(text, 'steer'); } catch (e) { return { accepted: false, reason: (e as Error).message }; }
     const reason = agent ? agent.steerUnavailableReason() : '실행 중인 요청이 없어요.';
     if (reason || !agent) return { accepted: false, reason };
     let steerId: string | undefined;
@@ -334,7 +364,7 @@ export class HeadlessSession implements RemoteSession {
     this.changed();
   }
 
-  queueList() { return { queue: [...this.queue], paused: this.paused }; }
+  queueList() { return { queue: queueForView(this.queue), paused: this.paused }; }
   queueRemove(entryId: string) {
     const index = this.queue.findIndex(e => e.id === entryId);
     if (index < 0) throw new RemoteError('not_found', '대기열 항목이 없습니다.');

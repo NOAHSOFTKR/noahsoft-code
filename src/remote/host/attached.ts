@@ -9,7 +9,7 @@ import type { TurnRecord } from '../../turn-history.js';
 import type { QueueEntryView, SessionView } from '../shared/protocol.js';
 import type { ApprovalBroker } from './approvals.js';
 import { EventLog } from './events.js';
-import { boundedDiff, RemoteError, summarizeTurns, toSessionEvent, usageOf, type RemoteSession } from './session.js';
+import { boundedDiff, queueForView, RemoteError, remotePromptText, summarizeTurns, toSessionEvent, usageOf, type RemoteSession } from './session.js';
 
 export interface AttachedSessionOptions {
   title: string;
@@ -25,6 +25,8 @@ export interface AttachedSessionOptions {
   queue: () => string[];
   turns: () => Map<number, TurnRecord>;
   interrupt: () => Promise<void>;
+  /** Drops prompts waiting in the terminal queue (emergency stop). */
+  dropQueued: () => number;
   onModeChange: () => void;
   audit: (event: string, fields: Record<string, unknown>) => void;
 }
@@ -83,13 +85,11 @@ export class AttachedSession implements RemoteSession {
   }
 
   private queueView(): QueueEntryView[] {
-    return this.o.queue().map(text => ({ id: randomUUID(), text, source: 'local', at: Date.now() }));
+    return queueForView(this.o.queue().map(text => ({ id: randomUUID(), text, source: 'local', at: Date.now() })));
   }
 
   prompt(text: string, by: string): QueueEntryView {
-    const value = text.trim();
-    if (!value) throw new RemoteError('bad_request', '빈 프롬프트입니다.');
-    if (value.startsWith('/')) throw new RemoteError('policy', '원격에서는 슬래시 명령을 실행할 수 없습니다.');
+    const value = remotePromptText(text);
     if (this.o.queue().length >= 100) throw new RemoteError('busy', '대기열이 가득 찼습니다.');
     this.o.submit(value);
     this.o.audit('session.prompt', { session: this.id, by });
@@ -100,8 +100,8 @@ export class AttachedSession implements RemoteSession {
 
   steer(text: string, by: string) {
     const agent = this.o.agent();
-    const value = text.trim();
-    if (value.startsWith('/')) return { accepted: false, reason: 'Steer에는 일반 프롬프트만 보낼 수 있습니다.' };
+    let value: string;
+    try { value = remotePromptText(text, 'steer'); } catch (e) { return { accepted: false, reason: (e as Error).message }; }
     const reason = agent.steerUnavailableReason();
     if (reason) return { accepted: false, reason };
     let steerId: string | undefined;
@@ -138,10 +138,13 @@ export class AttachedSession implements RemoteSession {
 
   async emergencyStop(by: string) {
     this.o.broker.denyAll('emergency_stop', this.id);
+    // Drop queued prompts first so the interrupted turn is not followed by the next one.
+    const dropped = this.o.dropQueued();
     await this.o.interrupt().catch(() => undefined);
     const agent = this.o.agent();
     for (const t of agent.listTasks()) if (t.status === 'running') await agent.stopTask(t.task_id).catch(() => undefined);
-    this.log.push({ kind: 'notice', text: `비상 중단: ${by}` });
+    this.log.push({ kind: 'notice', text: `비상 중단: ${by}${dropped ? ` · 대기 요청 ${dropped}개 취소` : ''}` });
+    this.log.push({ kind: 'queue', queue: this.queueView(), paused: false });
   }
 
   async close() { this.o.broker.denyAll('remote_stopped', this.id); this.log.flushText(); }

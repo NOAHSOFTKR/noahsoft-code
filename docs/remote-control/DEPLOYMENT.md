@@ -153,11 +153,16 @@ KillSignal=SIGTERM
 3. 운영에서는 NS Account 토큰을 입력해요(로그인 연동은 NS Account 규격 확정 후 연결 필요).
 4. 홈 화면에 추가하면 PWA로 실행돼요. 기기 키는 브라우저 IndexedDB에 추출 불가 키로 저장돼요.
 
-## 5. 운영 점검 목록
+## 5. Web 제공 위치
+
+종단간 암호화는 Relay가 메시지를 볼 수 없게 하지만, 브라우저 기기가 **Relay에서 받은 JS를 실행**하면 Relay 운영자가 그 코드를 바꿔 페어링 코드나 복호화된 내용에 접근할 수 있어요. Relay를 직접 운영하지 않는다면 `dist/web`을 신뢰하는 별도 출처(사내 정적 호스팅 등)에서 제공하고, 그 출처를 `CVP_RELAY_ALLOWED_ORIGINS`에 넣으세요. 이때 페어링 링크의 경로를 그 출처로 바꿔 열어야 해요(링크의 `#pair=` 부분은 그대로).
+
+## 6. 운영 점검 목록
 
 - [ ] Relay는 TLS 뒤, 루프백 바인딩
 - [ ] `CVP_RELAY_ENV` 미설정(운영) 및 NS Account 어댑터 검증 완료
 - [ ] Relay 환경에 공급자 자격 증명 없음
 - [ ] 호스트 `~/.cvp/remote/` 권한 0700/0600 유지(호스트 신원 키 포함)
 - [ ] 감사 로그 주기적 `cvp remote audit verify`
+- [ ] Web을 Relay와 분리된 신뢰 출처에서 제공(Relay를 제3자가 운영하는 경우)
 - [ ] 분실 기기는 `cvp remote revoke` 또는 Web의 기기 관리에서 해제
