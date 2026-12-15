@@ -110,8 +110,6 @@ export class RelaySessions implements AccountVerifier {
   readonly kind = 'ns-account' as const;
   private readonly key: Buffer;
   private data: SessionData = { families: {}, tokens: {} };
-  /** Successor of a just-rotated token, kept in memory for the grace window only. */
-  private readonly successors = new Map<string, { raw: string; until: number }>();
   audit?: AuditLog;
 
   constructor(secret: string, private readonly o: RelaySessionOptions = {}) {
@@ -144,7 +142,8 @@ export class RelaySessions implements AccountVerifier {
   private get accessTtl() { return this.o.accessTtlMs ?? 15 * 60_000; }
 
   private prune(now = Date.now()) {
-    for (const [sid, f] of Object.entries(this.data.families)) if (f.revokedAt || f.expiresAt <= now) delete this.data.families[sid];
+    // Families from before account IDs were namespaced cannot mint verifiable tokens: sign them out.
+    for (const [sid, f] of Object.entries(this.data.families)) if (f.revokedAt || f.expiresAt <= now || !ACCOUNT_ID.test(f.accountId)) delete this.data.families[sid];
     for (const [h, t] of Object.entries(this.data.tokens)) if (t.expiresAt <= now || !this.data.families[t.sid]) delete this.data.tokens[h];
   }
 
@@ -161,8 +160,13 @@ export class RelaySessions implements AccountVerifier {
     return { accessToken: `${ACCESS_PREFIX}${body}.${b64(createHmac('sha256', this.key).update(body).digest())}`, expiresAt: payload.exp * 1000 };
   }
 
-  private mintRefresh(sid: string): { refreshToken: string; refreshExpiresAt: number } {
-    const raw = REFRESH_PREFIX + randomToken();
+  /**
+   * The successor of a rotated token is derived from the old token's hash with the server key, so a
+   * retry within the grace window gets the same token again, also after a relay restart.
+   */
+  private successorOf(oldHash: string) { return REFRESH_PREFIX + b64(createHmac('sha256', this.key).update(`refresh-successor\n${oldHash}`).digest()); }
+
+  private mintRefresh(sid: string, raw = REFRESH_PREFIX + randomToken()): { refreshToken: string; refreshExpiresAt: number } {
     const expiresAt = Math.min(Date.now() + (this.o.refreshTtlMs ?? 30 * 24 * 3600_000), this.data.families[sid].expiresAt);
     this.data.tokens[sha256(raw)] = { sid, expiresAt };
     return { refreshToken: raw, refreshExpiresAt: expiresAt };
@@ -173,7 +177,7 @@ export class RelaySessions implements AccountVerifier {
     if (!USER_ID.test(userId)) throw new AccountAuthError('NS Account 사용자 ID 형식이 올바르지 않습니다.');
     const accountId = nsAccountId(userId);
     const now = Date.now();
-    return this.transact(() => {
+    const issued = this.transact(() => {
       this.prune(now);
       // Bound sign-ins per account and client type: the oldest ones of the same type are signed out,
       // so many browser sign-ins never push the host's CLI sign-in out.
@@ -182,9 +186,11 @@ export class RelaySessions implements AccountVerifier {
       const sid = randomToken(24);
       this.data.families[sid] = { accountId, client, createdAt: now, expiresAt: now + (this.o.familyTtlMs ?? 90 * 24 * 3600_000) };
       const refresh = this.mintRefresh(sid);
-      this.audit?.record('auth.signed_in', { account: accountId, client, session: sid.slice(0, 8) });
-      return { ...this.mintAccess(accountId, sid), accountId, ...refresh };
+      return { ...this.mintAccess(accountId, sid), accountId, ...refresh, sid };
     });
+    this.audit?.record('auth.signed_in', { account: accountId, client, session: issued.sid.slice(0, 8) });
+    const { sid: _sid, ...tokens } = issued;
+    return tokens;
   }
 
   /**
@@ -200,13 +206,13 @@ export class RelaySessions implements AccountVerifier {
     const fam = rec && this.familyActive(rec.sid, now);
     // A token only works through the channel of the client it was issued to (cookie vs body).
     if (!rec || !fam || rec.expiresAt <= now || fam.client !== client) throw new AccountAuthError('로그인이 만료되었습니다.');
-    for (const [k, v] of this.successors) if (v.until <= now) this.successors.delete(k);
     if (rec.usedAt !== undefined) {
-      const next = this.successors.get(hash);
       if (now - rec.usedAt <= this.grace) {
-        const nextRec = next && this.data.tokens[sha256(next.raw)];
-        const access = { ...this.mintAccess(fam.accountId, rec.sid), accountId: fam.accountId };
-        return nextRec ? { ...access, refreshToken: next!.raw, refreshExpiresAt: nextRec.expiresAt } : access;
+        // Same successor again; if that one was rotated already, this request lost the race.
+        const next = this.successorOf(hash);
+        const nextRec = this.data.tokens[sha256(next)];
+        if (!nextRec) throw new AccountAuthError('로그인이 만료되었습니다.');
+        return { ...this.mintAccess(fam.accountId, rec.sid), accountId: fam.accountId, refreshToken: next, refreshExpiresAt: nextRec.expiresAt };
       }
       this.transact(() => this.revokeFamily(rec.sid, 'reuse', false));
       throw new AccountAuthError('로그인이 만료되었습니다.');
@@ -215,9 +221,8 @@ export class RelaySessions implements AccountVerifier {
       // Keep only the token being rotated out (for grace/reuse detection) and the new one.
       for (const [h, t] of Object.entries(this.data.tokens)) if (t.sid === rec.sid && t.usedAt !== undefined) delete this.data.tokens[h];
       this.data.tokens[hash].usedAt = now;
-      return this.mintRefresh(rec.sid);
+      return this.mintRefresh(rec.sid, this.successorOf(hash));
     });
-    this.successors.set(hash, { raw: issued.refreshToken, until: now + this.grace });
     return { ...this.mintAccess(fam.accountId, rec.sid), accountId: fam.accountId, ...issued };
   }
 
@@ -250,7 +255,7 @@ export class RelaySessions implements AccountVerifier {
     if (p.exp * 1000 <= Date.now()) throw new AccountAuthError('토큰이 만료되었습니다.');
     // A signed-out family invalidates its access tokens at the next connection.
     if (!this.familyActive(p.sid)) throw new AccountAuthError('로그아웃된 세션입니다.');
-    return { accountId: p.acct, subject: `ns:${p.acct}`, expiresAt: p.exp * 1000, development: false };
+    return { accountId: p.acct, subject: p.acct, expiresAt: p.exp * 1000, development: false };
   }
 }
 
@@ -287,7 +292,10 @@ export function nsAccountExchange(cfg: NsAccountLinkConfig, timeoutMs = 10_000):
 
 const COOKIE_PATH = '/v1/auth';
 const STATE_TTL = 10 * 60_000;
-const HANDOFF_TTL = 60_000;
+/** The CLI handoff code is single-use and PKCE-bound; this leaves time to read the confirmation page. */
+const HANDOFF_TTL = 5 * 60_000;
+/** Login cookies kept per browser (parallel logins); older ones are cleared on a new login. */
+const MAX_LOGIN_COOKIES = 3;
 /** Bounds the replay set of consumed login states; states also expire after STATE_TTL. */
 const MAX_USED_STATES = 20_000;
 
@@ -335,12 +343,12 @@ export class NsAccountLinkEndpoints {
   /** `__Secure-` on https: such a cookie cannot be set or overwritten over plain http. */
   readonly refreshCookie: string;
   private readonly loginCookiePrefix: string;
-  private readonly publicHost: string;
+  private readonly publicOrigin: string;
 
   constructor(private readonly cfg: NsAccountLinkConfig, readonly sessions: RelaySessions, private readonly exchange: ExchangeCode = nsAccountExchange(cfg)) {
     this.secureCookies = cfg.publicUrl.startsWith('https:');
     this.callbackUrl = `${cfg.publicUrl}/v1/auth/callback`;
-    this.publicHost = new URL(cfg.publicUrl).host;
+    this.publicOrigin = new URL(cfg.publicUrl).origin;
     const prefix = this.secureCookies ? '__Secure-' : '';
     this.refreshCookie = `${prefix}cvp_refresh`;
     this.loginCookiePrefix = `${prefix}cvp_login_`;
@@ -355,10 +363,10 @@ export class NsAccountLinkEndpoints {
 
   private mac(kind: string, value: string) { return b64(createHmac('sha256', this.loginKey).update(`${kind}\n${value}`).digest()).slice(0, 32); }
 
-  /** Same-origin browser request from the relay's public origin. */
+  /** Same-origin browser request from the relay's public origin (scheme, host and port). */
   private sameOrigin(req: http.IncomingMessage): boolean {
     if (!this.b?.originAllowed(req)) return false;
-    try { return new URL(req.headers.origin!).host === this.publicHost; } catch { return false; }
+    try { return new URL(req.headers.origin!).origin === this.publicOrigin; } catch { return false; }
   }
 
   private prune(now = Date.now()) {
@@ -388,7 +396,7 @@ export class NsAccountLinkEndpoints {
       const route = `${req.method} ${url.pathname}`;
       switch (route) {
         case 'GET /v1/auth/config': return json(200, { login: true });
-        case 'GET /v1/auth/login': return this.login(url, redirect, json);
+        case 'GET /v1/auth/login': return this.login(req, url, redirect, json);
         case 'GET /v1/auth/callback': return await this.callback(req, url, redirect, page, json);
         case 'POST /v1/auth/token': return await this.token(req, json);
         case 'POST /v1/auth/refresh': return await this.refresh(req, json);
@@ -406,7 +414,7 @@ export class NsAccountLinkEndpoints {
    * issue time and the nonce hash with an HMAC, and the nonce plus CLI parameters travel in a signed
    * httpOnly cookie whose name is derived from the state, so parallel logins do not overwrite each other.
    */
-  private login(url: URL, redirect: (l: string, c?: string[]) => void, json: (s: number, b: unknown) => void) {
+  private login(req: http.IncomingMessage, url: URL, redirect: (l: string, c?: string[]) => void, json: (s: number, b: unknown) => void) {
     const login: LoginState = { n: randomToken(), t: Date.now() };
     if (url.searchParams.get('client') === 'cli') {
       const target = loopbackRedirect(url.searchParams.get('redirect_uri'));
@@ -424,7 +432,17 @@ export class NsAccountLinkEndpoints {
     authorize.searchParams.set('redirect_uri', this.callbackUrl);
     authorize.searchParams.set('state', state);
     // Lax: the callback arrives as a top-level navigation from the NS Account origin.
-    redirect(authorize.toString(), [this.cookie(this.loginCookiePrefix + nh, `${value}.${this.mac('cookie', value)}`, STATE_TTL / 1000, 'Lax')]);
+    redirect(authorize.toString(), [...this.staleLoginCookies(req), this.cookie(this.loginCookiePrefix + nh, `${value}.${this.mac('cookie', value)}`, STATE_TTL / 1000, 'Lax')]);
+  }
+
+  /** Clears all but the newest login cookies of this browser, so repeated logins cannot pile cookies up. */
+  private staleLoginCookies(req: http.IncomingMessage): string[] {
+    const mine = Object.entries(parseCookies(req.headers.cookie)).filter(([k]) => k.startsWith(this.loginCookiePrefix)).map(([k, v]) => {
+      let t = 0;
+      try { t = Number(JSON.parse(Buffer.from(v.slice(0, v.lastIndexOf('.')), 'base64url').toString('utf8'))?.t) || 0; } catch { /* unreadable: oldest */ }
+      return { k, t };
+    }).sort((a, b) => b.t - a.t);
+    return mine.slice(MAX_LOGIN_COOKIES - 1).map(({ k }) => this.cookie(k, '', 0, 'Lax'));
   }
 
   /** Verifies the state and the browser's login cookie; undefined when the flow did not start here. */
@@ -513,9 +531,10 @@ export class NsAccountLinkEndpoints {
       let t: IssuedTokens;
       try { t = this.sessions.refresh(raw ?? '', 'web'); }
       catch (error) {
-        // Only a rejected sign-in clears the cookie; a storage error stays a server error.
+        // A storage error stays a server error. The cookie is left alone: a late request of another tab
+        // may carry an older token than the cookie the browser holds now.
         if (!(error instanceof AccountAuthError)) throw error;
-        return json(401, { error: 'unauthorized' }, { 'set-cookie': this.cookie(this.refreshCookie, '', 0, 'Strict') });
+        return json(401, { error: 'unauthorized' });
       }
       const set: Record<string, string> = t.refreshToken ? { 'set-cookie': this.cookie(this.refreshCookie, t.refreshToken, ((t.refreshExpiresAt ?? 0) - Date.now()) / 1000, 'Strict') } : {};
       return json(200, { accessToken: t.accessToken, expiresAt: t.expiresAt, accountId: t.accountId }, set);

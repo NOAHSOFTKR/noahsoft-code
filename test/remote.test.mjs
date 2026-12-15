@@ -781,6 +781,14 @@ test('NS Account 계정 연결: 웹 로그인 → httpOnly 갱신 쿠키 → acc
   assert.throws(() => new DevAccountAuth(SECRET, { env }).mint(`ns:${ns.user}`), /ns:/, '개발용 인증은 ns: 계정을 만들 수 없음');
   // Cross-origin and non-relay tokens.
   assert.equal((await b.post('/v1/auth/refresh', { origin: 'https://evil.example' })).status, 403);
+  assert.equal((await b.post('/v1/auth/refresh', { origin: url.replace('http:', 'https:') })).status, 403, '스킴이 다른 Origin 거부');
+  // A storage failure is a server error and keeps the sign-in (no 401, cookie untouched).
+  const save = sessions.save;
+  sessions.save = () => { throw new Error('disk full'); };
+  const failed = await b.post('/v1/auth/refresh');
+  sessions.save = save;
+  assert.equal(failed.status, 500);
+  assert.equal(failed.headers.getSetCookie().length, 0);
   await assert.rejects(sessions.verify(new DevAccountAuth(SECRET, { env }).mint(ns.user)), /Relay 로그인 토큰이 아닙니다/);
 
   // Rotation: the previous cookie still works within the grace window (parallel tabs) and gets the same successor.
@@ -808,6 +816,23 @@ test('NS Account 계정 연결: 웹 로그인 → httpOnly 갱신 쿠키 → acc
   await assert.rejects(sessions.verify(t2.accessToken));
 });
 
+test('Relay 로그인 세션: 재시작 후에도 같은 다음 토큰, 클라이언트 종류별 로그인 수 제한', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-relay-sessions-'));
+  const secret = 'relay-session-secret-0123456789abcdef0123';
+  const a = new RelaySessions(secret, { dataDir, maxFamiliesPerAccount: 2 });
+  const first = a.issue('cuser1', 'cli');
+  const rotated = a.refresh(first.refreshToken, 'cli');
+  // The response was lost and the relay restarted: the retry gets the same successor.
+  const b = new RelaySessions(secret, { dataDir, maxFamiliesPerAccount: 2 });
+  assert.equal(b.refresh(first.refreshToken, 'cli').refreshToken, rotated.refreshToken);
+  assert.equal((await b.verify(b.refresh(rotated.refreshToken, 'cli').accessToken)).accountId, 'ns:cuser1');
+  // Browser sign-ins never push the CLI sign-in out; the oldest of the same type goes.
+  const w1 = b.issue('cuser1', 'web'); b.issue('cuser1', 'web'); b.issue('cuser1', 'web');
+  assert.throws(() => b.refresh(w1.refreshToken, 'web'), /만료/);
+  assert.equal(b.issue('cuser2', 'cli').accountId, 'ns:cuser2');
+  assert.throws(() => b.refresh(first.refreshToken, 'web'), /만료/, '다른 클라이언트 종류로는 갱신 불가');
+});
+
 test('NS Account 계정 연결: state·쿠키 검증, 거부·교환 실패, 설정 검증', async () => {
   const ns = await fakeNsAccount();
   const { url } = await startLinkedRelay(ns);
@@ -821,6 +846,10 @@ test('NS Account 계정 연결: state·쿠키 검증, 거부·교환 실패, 설
   assert.equal((await a.get(forged.toString())).status, 400, '서명이 맞지 않는 state 거부');
   assert.equal((await a.get(callback)).headers.get('location'), '/#login=ok');
   assert.equal((await a.get(callback)).status, 400, 'state 재사용 거부');
+  // Repeated logins do not pile up login cookies in one browser.
+  const many = browser(url);
+  for (let i = 0; i < 6; i++) await many.get(`${url}/v1/auth/login`);
+  assert.ok([...many.jar.keys()].filter(k => k.startsWith('cvp_login_')).length <= 3);
   // Denied consent and a wrong service key.
   ns.deny = true;
   const d = browser(url); d.ns = ns.url;

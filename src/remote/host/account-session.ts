@@ -56,9 +56,11 @@ const STALE_LOCK_MS = 30_000;
 async function withLock<T>(file: string, fn: () => Promise<T>, waitMs = 20_000): Promise<T> {
   const lock = `${file}.lock`;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  // Owner token: the lock is only removed by the process that still holds it.
+  const owner = `${process.pid}.${randomBytes(9).toString('hex')}`;
   const end = Date.now() + waitMs;
   for (;;) {
-    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 }); break; }
+    try { fs.writeFileSync(lock, owner, { flag: 'wx', mode: 0o600 }); break; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       if (isStale(lock)) { stealStale(lock); continue; }
@@ -66,7 +68,9 @@ async function withLock<T>(file: string, fn: () => Promise<T>, waitMs = 20_000):
       await new Promise(r => setTimeout(r, 100));
     }
   }
-  try { return await fn(); } finally { try { fs.unlinkSync(lock); } catch { /* gone */ } }
+  try { return await fn(); } finally {
+    try { if (fs.readFileSync(lock, 'utf8') === owner) fs.unlinkSync(lock); } catch { /* gone */ }
+  }
 }
 
 function isStale(lock: string): boolean {
