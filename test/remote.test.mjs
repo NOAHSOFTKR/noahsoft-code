@@ -303,15 +303,17 @@ test('승인 경쟁: 터미널과 원격 동시 응답은 먼저 온 것만, 만
   assert.equal(await p, 'n');
   assert.equal(broker.respond('s', view.approvalId, view.nonce, 'allow', 'remote').code, 'already_resolved');
 
-  // Remote answers first; the local prompt is cancelled.
+  // Remote answers first; the local prompt is cancelled and the terminal learns who answered.
   let localSignal;
-  const p2 = broker.request('s', ctx, undefined, (signal) => { localSignal = signal; return new Promise(() => undefined); });
+  const seen = [];
+  const p2 = broker.request('s', ctx, undefined, (signal) => { localSignal = signal; return new Promise(() => undefined); }, a => seen.push(a.source));
   const [v2] = broker.list('s');
   assert.equal(broker.respond('s', v2.approvalId, 'wrong-nonce', 'allow', 'remote').code, 'forbidden');
   assert.equal(broker.respond('other', v2.approvalId, v2.nonce, 'allow', 'remote').code, 'not_found');
   assert.equal(broker.respond('s', v2.approvalId, v2.nonce, 'allow', 'remote').ok, true);
   assert.equal(await p2, 'y');
   assert.equal(localSignal.aborted, true);
+  assert.deepEqual(seen, ['remote']);
 
   // Many simultaneous answers: exactly one wins.
   const p3 = broker.request('s', ctx, undefined);

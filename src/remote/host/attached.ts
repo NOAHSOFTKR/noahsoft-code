@@ -7,7 +7,7 @@ import type { CostTracker } from '../../cost.js';
 import { parsePermissionMode, permissionRank, type ApprovalContext, type Asker, type CvpPermissionMode, type PermissionState } from '../../permissions.js';
 import type { TurnRecord } from '../../turn-history.js';
 import type { QueueEntryView, SessionView } from '../shared/protocol.js';
-import type { ApprovalBroker } from './approvals.js';
+import type { ApprovalAnswer, ApprovalBroker } from './approvals.js';
 import { EventLog } from './events.js';
 import { boundedDiff, queueForView, RemoteError, remotePromptText, summarizeTurns, toSessionEvent, usageOf, type RemoteSession } from './session.js';
 
@@ -28,6 +28,8 @@ export interface AttachedSessionOptions {
   /** Drops prompts waiting in the terminal queue (emergency stop). */
   dropQueued: () => number;
   onModeChange: () => void;
+  /** Shows on the terminal that a remote device answered its approval prompt. */
+  onRemoteAnswer?: (answer: ApprovalAnswer) => void;
   audit: (event: string, fields: Record<string, unknown>) => void;
 }
 
@@ -66,7 +68,7 @@ export class AttachedSession implements RemoteSession {
   /** Approval asker: races the terminal prompt against remote devices. */
   ask(question: string, signal: AbortSignal | undefined, context: ApprovalContext | undefined, local: Asker): Promise<string> {
     if (!context) return local(question, signal);
-    return this.o.broker.request(this.id, context, signal, sig => local(question, sig));
+    return this.o.broker.request(this.id, context, signal, sig => local(question, sig), answer => { if (answer.source === 'remote') this.o.onRemoteAnswer?.(answer); });
   }
 
   // --- RemoteSession ------------------------------------------------------

@@ -34,7 +34,7 @@ export class ApprovalBroker {
    * with no local prompt, expiry denies the request.
    * Returns the answer string understood by the existing canUseTool prompt ('y', 'n', or the local answer).
    */
-  request(sessionId: string, ctx: ApprovalContext, signal: AbortSignal | undefined, local?: (signal: AbortSignal) => Promise<string | null>): Promise<string> {
+  request(sessionId: string, ctx: ApprovalContext, signal: AbortSignal | undefined, local?: (signal: AbortSignal) => Promise<string | null>, onAnswer?: (answer: ApprovalAnswer) => void): Promise<string> {
     const now = Date.now();
     const view: ApprovalView = {
       approvalId: randomUUID(),
@@ -67,6 +67,7 @@ export class ApprovalBroker {
           while (this.settled.size > 1000) this.settled.delete(this.settled.keys().next().value!);
           localAbort.abort();
           this.o.onResolved(view, answer);
+          try { onAnswer?.(answer); } catch { /* display only */ }
           resolve(answer.raw);
         },
       };

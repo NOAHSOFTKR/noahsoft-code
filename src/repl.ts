@@ -406,6 +406,7 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
             agent: () => session, tracker: () => tracker, submit: submitRemote,
             queue: () => interactive ? interactive.queue : [...remoteLines, ...lines], turns: () => turnRecords,
             interrupt: () => interrupt(), onModeChange: () => announceMode(),
+            onRemoteAnswer: answer => write(ui.dim(`\n  Remote · ${answer.decision === 'allow' ? '허용' : '거부'}\n`)),
             dropQueued: () => { const n = dropQueued(); if (n) write(ui.warn(`\n원격 긴급 중지: 대기 중이던 요청 ${n}개를 취소했어요.\n`)); return n; },
             audit: (event, fields) => host.manager.audit.record(event, fields),
           });
