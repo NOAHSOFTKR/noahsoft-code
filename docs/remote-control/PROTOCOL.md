@@ -38,10 +38,10 @@ Relay는 연결 수(계정별·전체, 인증 전 연결 포함), 초당 메시�
 | 경로 | 설명 |
 |---|---|
 | `GET /v1/auth/config` | `{"login":true}`. 계정 연결이 없는 Relay는 404 |
-| `GET /v1/auth/login` | 1회용 `cvp_login` 쿠키(httpOnly, Lax, 10분)를 심고 NS Account `GET /account-links/authorize?service&redirect_uri&state`로 302. CLI는 `?client=cli&redirect_uri=http://127.0.0.1:<port>/callback&code_challenge=<S256>&state=<cli state>`를 붙여요 |
-| `GET /v1/auth/callback` | `state`와 `cvp_login` 쿠키가 모두 맞아야 해요(1회용). NS Account `POST /internal/account-links/exchange`(`X-Service-Key`)로 `userId`를 받아요. 브라우저: `cvp_refresh` 쿠키를 심고 `/#login=ok`로 302. CLI: 60초짜리 1회용 code를 붙여 loopback 주소로 302. 거부·실패는 `/#login=denied` / `/#login=failed` 또는 `?error=` |
+| `GET /v1/auth/login` | 서명된 1회용 `cvp_login_<state 일부>` 쿠키(httpOnly, Lax, 10분)를 심고 NS Account `GET /account-links/authorize?service&redirect_uri&state`로 302. `state`는 발급 시각과 쿠키 nonce 해시를 HMAC으로 묶은 값(191자 이하)이고 Relay는 따로 저장하지 않아요. CLI는 `?client=cli&redirect_uri=http://127.0.0.1:<port>/callback&code_challenge=<S256>&state=<cli state>`를 붙여요(`127.0.0.1`·`[::1]`, 포트, `/callback` 경로만 허용) |
+| `GET /v1/auth/callback` | `state`와 `cvp_login` 쿠키가 모두 맞아야 해요(1회용). NS Account `POST /internal/account-links/exchange`(`X-Service-Key`)로 `userId`를 받아요. 브라우저: `cvp_refresh` 쿠키를 심고 `/#login=ok`로 302. CLI: 계정을 보여 주는 확인 페이지(200)를 응답하고, 사용자가 "계속"을 누르면 60초짜리 1회용 code를 붙인 loopback 주소로 이동해요. 거부·실패는 `/#login=denied` / `/#login=failed` 또는 `?error=` |
 | `POST /v1/auth/token` | CLI 전용(Origin 헤더가 있으면 403). `{"code","code_verifier"}` → `{accessToken, expiresAt, accountId, refreshToken, refreshExpiresAt}` |
-| `POST /v1/auth/refresh` | 브라우저: 같은 출처의 Origin과 `cvp_refresh` 쿠키 → `{accessToken, expiresAt, accountId}` + 회전된 쿠키. CLI: Origin 없이 `{"refreshToken"}` → 새 refreshToken 포함. 실패는 401 |
+| `POST /v1/auth/refresh` | 브라우저: 같은 출처의 Origin과 `cvp_refresh` 쿠키 → `{accessToken, expiresAt, accountId}` + 회전된 쿠키. CLI: Origin 없이 `{"refreshToken"}` → 새 refreshToken 포함. 브라우저 로그인의 토큰은 쿠키로만, CLI 로그인의 토큰은 본문으로만 받아요. 회전 직후 30초 안에 이전 토큰이 오면 같은 다음 토큰을 다시 줘요. 로그인 거부는 401, 저장 실패 같은 서버 오류는 500(이때 로그인은 유지돼요) |
 | `POST /v1/auth/logout` | 그 로그인(갱신 토큰 계열)을 해제해요. 204 |
 
 모든 응답은 `cache-control: no-store`예요. 요청 본문은 JSON, 4KB 이하만 받아요. 로그아웃하거나 재사용이 탐지된 로그인의 access 토큰은 다음 연결부터 거부돼요.

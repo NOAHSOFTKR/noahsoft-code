@@ -2,6 +2,8 @@
 // in an httpOnly cookie on the relay origin; this code only ever sees short-lived access tokens.
 
 const PENDING_PAIR = 'cvp-pending-pair';
+/** Same as the relay's login window; an older pairing link is dropped instead of being reused later. */
+const PENDING_TTL_MS = 10 * 60_000;
 
 /** Sign-in works only against the relay that served this page (the cookie lives there). */
 export function sameRelay(relayUrl: string): boolean {
@@ -31,14 +33,18 @@ export function refreshAccess(): Promise<string | undefined> {
 
 /** Leaves for the NS Account sign-in. A pairing link in progress survives the round trip in this tab only. */
 export function startLogin(pendingPairLink?: string): void {
-  if (pendingPairLink) sessionStorage.setItem(PENDING_PAIR, pendingPairLink);
+  if (pendingPairLink) sessionStorage.setItem(PENDING_PAIR, JSON.stringify({ link: pendingPairLink, until: Date.now() + PENDING_TTL_MS }));
+  else sessionStorage.removeItem(PENDING_PAIR);
   location.assign('/v1/auth/login');
 }
 
 export function takePendingPair(): string | undefined {
-  const v = sessionStorage.getItem(PENDING_PAIR) ?? undefined;
+  const raw = sessionStorage.getItem(PENDING_PAIR);
   sessionStorage.removeItem(PENDING_PAIR);
-  return v;
+  try {
+    const v = raw ? JSON.parse(raw) as { link?: unknown; until?: unknown } : undefined;
+    return typeof v?.link === 'string' && typeof v.until === 'number' && v.until > Date.now() ? v.link : undefined;
+  } catch { return undefined; }
 }
 
 export async function logout(): Promise<void> {

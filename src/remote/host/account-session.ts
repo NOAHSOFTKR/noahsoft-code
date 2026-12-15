@@ -15,9 +15,12 @@ import { AccountAuthError, AccountReauthRequired, type AccountTokenSource } from
 import { readJson, writePrivateJson } from '../fsutil.js';
 import { relayHttpBase } from './connector.js';
 
+/** Relay account IDs of NS Account sign-ins (`ns:<NS Account userId>`). */
+const ACCOUNT_ID = /^ns:[A-Za-z0-9_-]{1,128}$/;
+
 const SessionFile = z.strictObject({
   relayUrl: z.string(),
-  accountId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  accountId: z.string().regex(ACCOUNT_ID),
   refreshToken: z.string().startsWith('cvprt_').max(200),
   savedAt: z.string(),
 });
@@ -26,7 +29,7 @@ type Session = z.infer<typeof SessionFile>;
 const TokenResponse = z.object({
   accessToken: z.string().startsWith('cvpr.').max(4096),
   expiresAt: z.number(),
-  accountId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  accountId: z.string().regex(ACCOUNT_ID),
   refreshToken: z.string().startsWith('cvprt_').max(200),
 });
 
@@ -47,20 +50,40 @@ async function postJson(url: string, body: unknown, timeoutMs = 15_000): Promise
   return { status: res.status, body: parsed };
 }
 
+const STALE_LOCK_MS = 30_000;
+
 /** Exclusive lock file with stale-lock recovery. */
 async function withLock<T>(file: string, fn: () => Promise<T>, waitMs = 20_000): Promise<T> {
   const lock = `${file}.lock`;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const end = Date.now() + waitMs;
   for (;;) {
     try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 }); break; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) { fs.unlinkSync(lock); continue; } } catch { continue; }
+      if (isStale(lock)) { stealStale(lock); continue; }
       if (Date.now() > end) throw new AccountAuthError('다른 프로세스가 Relay 로그인을 갱신하고 있습니다. 잠시 후 다시 시도하세요.');
       await new Promise(r => setTimeout(r, 100));
     }
   }
   try { return await fn(); } finally { try { fs.unlinkSync(lock); } catch { /* gone */ } }
+}
+
+function isStale(lock: string): boolean {
+  try { return Date.now() - fs.statSync(lock).mtimeMs > STALE_LOCK_MS; } catch { return false; }
+}
+
+/**
+ * Removes a stale lock. The rename is atomic, so of several processes only one takes the file; if
+ * what it took was a fresh lock that another process created in between, it is put back (link
+ * fails instead of overwriting when yet another lock exists, and that lock then wins).
+ */
+function stealStale(lock: string) {
+  const taken = `${lock}.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try { fs.renameSync(lock, taken); } catch { return; }
+  try {
+    if (!isStale(taken)) { try { fs.linkSync(taken, lock); } catch { /* a newer lock exists */ } }
+  } finally { try { fs.unlinkSync(taken); } catch { /* gone */ } }
 }
 
 export class RelaySessionTokenSource implements AccountTokenSource {
@@ -154,7 +177,14 @@ export async function loginWithRelay(relay: string, dir: string, write: (s: stri
     const t = await postJson(`${relayUrl}/v1/auth/token`, { code: r.code, code_verifier: verifier });
     const parsed = TokenResponse.safeParse(t.body);
     if (t.status !== 200 || !parsed.success) throw new AccountAuthError(`Relay 로그인 토큰을 받지 못했습니다(${t.status}).`);
-    writePrivateJson(accountSessionFile(dir), { relayUrl, accountId: parsed.data.accountId, refreshToken: parsed.data.refreshToken, savedAt: new Date().toISOString() });
+    const file = accountSessionFile(dir);
+    const previous = await withLock(file, async () => {
+      const old = readSession(dir);
+      writePrivateJson(file, { relayUrl, accountId: parsed.data.accountId, refreshToken: parsed.data.refreshToken, savedAt: new Date().toISOString() });
+      return old;
+    });
+    // The replaced sign-in is signed out at its relay so it does not stay valid unseen (best effort).
+    if (previous && previous.refreshToken !== parsed.data.refreshToken) await postJson(`${previous.relayUrl}/v1/auth/logout`, { refreshToken: previous.refreshToken }, 5_000).catch(() => undefined);
     return { accountId: parsed.data.accountId };
   } finally {
     clearTimeout(timer);
@@ -165,9 +195,14 @@ export async function loginWithRelay(relay: string, dir: string, write: (s: stri
 
 /** Signs the stored sign-in out at the relay (best effort) and deletes it. */
 export async function logoutFromRelay(dir: string): Promise<boolean> {
-  const s = readSession(dir);
+  const file = accountSessionFile(dir);
+  // Under the lock, so a concurrent refresh cannot write a rotated token back after the delete.
+  const s = await withLock(file, async () => {
+    const current = readSession(dir);
+    if (current) { try { fs.unlinkSync(file); } catch { /* gone */ } }
+    return current;
+  });
   if (!s) return false;
-  try { await postJson(`${s.relayUrl}/v1/auth/logout`, { refreshToken: s.refreshToken }); } catch { /* removed locally anyway */ }
-  try { fs.unlinkSync(accountSessionFile(dir)); } catch { /* gone */ }
+  await postJson(`${s.relayUrl}/v1/auth/logout`, { refreshToken: s.refreshToken }, 5_000).catch(() => undefined);
   return true;
 }

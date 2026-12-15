@@ -746,6 +746,11 @@ function browser(origin) {
         url = next;
         res = await this.get(url);
       }
+      // The CLI confirmation page: continue to the loopback address like a user clicking "계속".
+      if (res.status === 200 && /text\/html/.test(res.headers.get('content-type') ?? '')) {
+        const m = /id="continue" href="([^"]+)"/.exec(await res.text());
+        if (m) return m[1].replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
+      }
       return res.headers.get('location') ?? `status:${res.status}`;
     },
   };
@@ -757,29 +762,35 @@ test('NS Account 계정 연결: 웹 로그인 → httpOnly 갱신 쿠키 → acc
   const b = browser(url); b.ns = ns.url;
   const login = await b.get(`${url}/v1/auth/login`);
   assert.equal(login.status, 302);
-  assert.match(login.headers.getSetCookie().join(), /cvp_login=.*HttpOnly; SameSite=Lax; Path=\/v1\/auth/);
+  assert.match(login.headers.getSetCookie().join(), /cvp_login_[A-Za-z0-9_-]{22}=.*HttpOnly; SameSite=Lax; Path=\/v1\/auth/);
+  assert.ok(new URL(login.headers.get('location')).searchParams.get('state').length <= 191, 'NS Account state 길이 제한');
+  b.jar.clear();
   assert.equal(await b.follow(`${url}/v1/auth/login`), '/#login=ok');
   assert.match([...b.jar.keys()].join(), /cvp_refresh/);
-  assert.ok(!b.jar.has('cvp_login'), '1회용 로그인 쿠키 삭제');
+  assert.ok(![...b.jar.keys()].some(k => k.startsWith('cvp_login')), '1회용 로그인 쿠키 삭제');
 
   const r1 = await b.post('/v1/auth/refresh');
   assert.equal(r1.status, 200);
   const t1 = await r1.json();
   assert.equal(t1.refreshToken, undefined, '브라우저 응답 본문에는 갱신 토큰이 없음');
-  assert.equal((await sessions.verify(t1.accessToken)).accountId, ns.user);
+  assert.equal((await sessions.verify(t1.accessToken)).accountId, `ns:${ns.user}`);
   assert.equal((await sessions.verify(t1.accessToken)).development, false);
+  // A browser refresh token is not accepted through the CLI (body) channel.
+  const viaBody = await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ refreshToken: b.jar.get('cvp_refresh') }) });
+  assert.equal(viaBody.status, 401);
+  assert.throws(() => new DevAccountAuth(SECRET, { env }).mint(`ns:${ns.user}`), /ns:/, '개발용 인증은 ns: 계정을 만들 수 없음');
   // Cross-origin and non-relay tokens.
   assert.equal((await b.post('/v1/auth/refresh', { origin: 'https://evil.example' })).status, 403);
   await assert.rejects(sessions.verify(new DevAccountAuth(SECRET, { env }).mint(ns.user)), /Relay 로그인 토큰이 아닙니다/);
 
-  // Rotation: the previous cookie still works within the grace window (parallel tabs), access only.
+  // Rotation: the previous cookie still works within the grace window (parallel tabs) and gets the same successor.
   const old = b.jar.get('cvp_refresh');
   assert.equal((await b.post('/v1/auth/refresh')).status, 200);
   assert.notEqual(b.jar.get('cvp_refresh'), old);
   const current = b.jar.get('cvp_refresh');
   const graceRes = await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { origin: url, cookie: `cvp_refresh=${old}`, 'content-type': 'application/json' }, body: '{}' });
   assert.equal(graceRes.status, 200);
-  assert.equal(graceRes.headers.getSetCookie().length, 0);
+  assert.match(graceRes.headers.getSetCookie().join(), new RegExp(`cvp_refresh=${current};`));
   // After the grace window the reused token signs the whole sign-in out.
   await new Promise(r => setTimeout(r, 300));
   const reuse = await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { origin: url, cookie: `cvp_refresh=${old}`, 'content-type': 'application/json' }, body: '{}' });
@@ -806,6 +817,8 @@ test('NS Account 계정 연결: state·쿠키 검증, 거부·교환 실패, 설
   const nsRes = await fetch(start.headers.get('location'), { redirect: 'manual' });
   const callback = nsRes.headers.get('location');
   assert.equal((await fetch(callback, { redirect: 'manual' })).status, 400, '로그인 쿠키 없는 콜백 거부');
+  const forged = new URL(callback); forged.searchParams.set('state', `${Date.now().toString(36)}.${'A'.repeat(22)}.${'B'.repeat(32)}`);
+  assert.equal((await a.get(forged.toString())).status, 400, '서명이 맞지 않는 state 거부');
   assert.equal((await a.get(callback)).headers.get('location'), '/#login=ok');
   assert.equal((await a.get(callback)).status, 400, 'state 재사용 거부');
   // Denied consent and a wrong service key.
@@ -825,6 +838,14 @@ test('NS Account 계정 연결: state·쿠키 검증, 거부·교환 실패, 설
   await assert.rejects(createRelayAuth({ ...base, CVP_NS_ACCOUNT_SERVICE_KEY: '' }, undefined, never), /서비스 키/);
   await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_SESSION_SECRET: 'short' }, undefined, never), /32바이트/);
   await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_PUBLIC_URL: 'http://relay.example' }, undefined, never), /https/);
+  await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_PUBLIC_URL: 'https://relay.example/remote' }, undefined, never), /경로/);
+  // CLI redirects only to the loopback listener's /callback on an IP literal.
+  const cliLogin = (redirect) => fetch(`${url}/v1/auth/login?client=cli&redirect_uri=${encodeURIComponent(redirect)}&code_challenge=${'c'.repeat(43)}&state=${'s'.repeat(16)}`, { redirect: 'manual' }).then(r => r.status);
+  assert.equal(await cliLogin('http://127.0.0.1:5000/callback'), 302);
+  assert.equal(await cliLogin('http://[::1]:5000/callback'), 302);
+  assert.equal(await cliLogin('http://localhost:5000/callback'), 400);
+  assert.equal(await cliLogin('http://127.0.0.1:5000/other'), 400);
+  assert.equal(await cliLogin('http://127.0.0.1/callback'), 400);
   await assert.rejects(createRelayAuth({ ...base, CVP_NS_ACCOUNT_ADAPTER: '/x.mjs' }, undefined, never), /함께 설정할 수 없습니다/);
   await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_ENV: 'development' }, undefined, never), /운영 모드/);
 });
@@ -837,7 +858,7 @@ test('NS Account 계정 연결: 호스트 CLI 로그인(PKCE) → 토큰 자동 
   let loopback;
   const login = loginWithRelay(url, stateDir, () => undefined, { input: new (await import('node:stream')).PassThrough(), onUrl: (u) => { b.follow(u).then(l => { loopback = l; return fetch(l); }); } });
   const { accountId } = await login;
-  assert.equal(accountId, ns.user);
+  assert.equal(accountId, `ns:${ns.user}`);
   assert.match(loopback, /^http:\/\/127\.0\.0\.1:\d+\/callback\?code=/);
   if (process.platform !== 'win32') assert.equal(fs.statSync(accountSessionFile(stateDir)).mode & 0o777, 0o600);
   // The handoff code is single-use and bound to the PKCE verifier; browsers may not redeem it.
@@ -850,13 +871,20 @@ test('NS Account 계정 연결: 호스트 CLI 로그인(PKCE) → 토큰 자동 
   assert.ok(tokens);
   assert.equal(RelaySessionTokenSource.load(stateDir, 'https://other-relay.example'), undefined);
   const access = await tokens.getToken();
-  assert.equal((await sessions.verify(access)).accountId, ns.user);
+  assert.equal((await sessions.verify(access)).accountId, `ns:${ns.user}`);
   assert.notEqual(JSON.parse(fs.readFileSync(accountSessionFile(stateDir), 'utf8')).refreshToken, saved, '회전된 갱신 토큰 저장');
   assert.equal(await tokens.getToken(), access, '만료 전에는 캐시');
+  // A lost refresh response: the rotated-out token gets the same successor again within the grace window.
+  const rotated = JSON.parse(fs.readFileSync(accountSessionFile(stateDir), 'utf8')).refreshToken;
+  const again = await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ refreshToken: saved }) });
+  assert.equal(again.status, 200);
+  assert.equal((await again.json()).refreshToken, rotated);
+  // A CLI refresh token is not accepted as a browser cookie.
+  assert.equal((await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { origin: url, cookie: `cvp_refresh=${rotated}`, 'content-type': 'application/json' }, body: '{}' })).status, 401);
 
   // The host signs in with it; a device of the same account (web sign-in) pairs, another account cannot.
   const { host } = await startHost(url, { tokens, stateDir });
-  assert.equal((await sessions.verify(access)).accountId, ns.user);
+  assert.equal((await sessions.verify(access)).accountId, `ns:${ns.user}`);
   const offer = await host.pair();
   assert.equal(await b.follow(`${url}/v1/auth/login`), '/#login=ok');
   const deviceToken = (await (await b.post('/v1/auth/refresh')).json()).accessToken;

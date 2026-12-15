@@ -60,7 +60,8 @@ export function assertDevelopmentAllowed(env: NodeJS.ProcessEnv = process.env): 
 const DEV_PREFIX = 'cvpdev.';
 const DevPayload = z.strictObject({
   sub: z.string().min(1).max(200),
-  acct: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
+  // `ns:` is reserved for NS Account sign-ins through the relay, so a development account never shares their state.
+  acct: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/).refine(a => !a.startsWith('ns:'), 'ns: 계정 ID는 개발용 인증에서 쓸 수 없습니다.'),
   aud: z.literal('cvp-remote-relay'),
   iat: z.number().int(),
   exp: z.number().int(),

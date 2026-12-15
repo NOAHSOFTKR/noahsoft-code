@@ -50,13 +50,16 @@ NS Account(`NOAHSOFTKR/oauth2`)는 외부 서비스에 토큰을 발급하지 �
    ```
 
 동작:
-- **Web(기기)**: 페어링 화면에서 "페어링"을 누르면 NS Account 로그인·동의 화면을 거쳐 돌아와요. Relay는 갱신 토큰을 `cvp_refresh` 쿠키(httpOnly, SameSite=Strict, `Path=/v1/auth`, https에서는 Secure)에 넣고, 페이지는 수명이 짧은 access 토큰만 받아요. 토큰이 만료되면 재연결할 때 자동으로 갱신해요. NS Account 로그인은 그 페이지를 제공한 Relay에서만 동작해요(쿠키가 그 출처에 있어서). Web을 다른 출처에서 제공하면 토큰을 직접 입력해야 해요.
-- **호스트**: `cvp remote login`(아래 3장)으로 한 번 로그인하면, 호스트가 갱신 토큰으로 access 토큰을 자동으로 받아요.
-- 토큰 수명: access 15분, 갱신 토큰 30일(쓸 때마다 회전), 로그인 한 번의 최대 수명 90일. 회전된 갱신 토큰을 다시 쓰면 그 로그인 전체를 로그아웃시켜요(탈취 대응). 브라우저 탭 여러 개가 동시에 갱신하는 경우만 30초 동안 허용해요.
-- 계정 ID는 NS Account `userId`예요. 같은 `userId`의 호스트·기기끼리만 연결돼요.
+- **Web(기기)**: 페어링 화면에서 "페어링"을 누르면 NS Account 로그인·동의 화면을 거쳐 돌아와요. Relay는 갱신 토큰을 `cvp_refresh` 쿠키(httpOnly, SameSite=Strict, `Path=/v1/auth`. https에서는 이름이 `__Secure-cvp_refresh`이고 Secure)에 넣고, 페이지는 수명이 짧은 access 토큰만 받아요. 토큰이 만료되면 재연결할 때 자동으로 갱신해요. NS Account 로그인은 그 페이지를 제공한 Relay에서만 동작해요(쿠키가 그 출처에 있어서). Web을 다른 출처에서 제공하면 토큰을 직접 입력해야 해요.
+- **호스트**: `cvp remote login`(아래 3장)으로 한 번 로그인하면, 호스트가 갱신 토큰으로 access 토큰을 자동으로 받아요. NS Account에서 돌아오면 "터미널 로그인 확인" 페이지가 계정을 보여 주고, "계속"을 눌러야 터미널로 넘어가요(남이 보낸 로그인 링크로 모르는 사이 로그인되지 않도록).
+- 토큰 수명: access 15분, 갱신 토큰 30일(쓸 때마다 회전), 로그인 한 번의 최대 수명 90일. 회전된 갱신 토큰을 다시 쓰면 그 로그인 전체를 로그아웃시켜요(탈취 대응). 단, 회전 직후 30초 동안은 같은 다음 토큰을 다시 돌려줘요(브라우저 탭 여러 개가 동시에 갱신하거나, CLI가 갱신 응답을 받지 못한 경우). 브라우저용 갱신 토큰은 쿠키로만, CLI용은 요청 본문으로만 쓸 수 있어요. 로그인 수는 계정별·클라이언트 종류별로 50개까지이고, 넘으면 가장 오래된 것부터 해제해요.
+- 계정 ID는 `ns:<NS Account userId>`예요. 같은 `userId`의 호스트·기기끼리만 연결돼요. `ns:` 접두사는 예약되어 있어서 개발용 인증으로는 만들 수 없어요.
 - Relay 데이터 디렉터리의 `auth-sessions.json`에는 갱신 토큰의 SHA-256 해시만 저장해요. 서비스 키는 저장하지도, 클라이언트로 보내지도 않아요.
 - `CVP_NS_ACCOUNT_ADAPTER`(아래 어댑터 방식)나 `CVP_RELAY_ENV=development`와 함께 설정하면 시작하지 않아요.
-- 확인하지 못한 점: 사용자가 이미 연결에 동의한 뒤 다시 로그인할 때 NS Account가 동의 화면을 다시 보여 주는지는 oauth2 코드로 확인하지 못했어요. 동의 화면이 매번 뜰 수 있어요.
+- 로그인 시작 상태는 Relay 메모리에 저장하지 않아요. `state`(HMAC 서명, 191자 이하)와 서명된 1회용 쿠키(`cvp_login_<state 일부>`)로 확인하고, 사용한 `state`만 10분 동안 기억해요.
+- NS Account 서버(`/account-links/authorize`)는 로그인할 때마다 동의 화면(Account UI)으로 보내요. 이미 연결한 사용자에게 Account UI가 동의를 자동으로 넘기는지는 API 코드만으로는 확인하지 못했어요. 동의 화면이 매번 뜰 수 있어요.
+- **NS Account 교환 한도**: `POST /internal/account-links/exchange`는 호출 IP당 60초에 10회로 제한돼요. 모든 로그인이 Relay 한 곳의 IP에서 교환되므로, Relay 전체에서 분당 로그인 10회가 상한이에요. 넘으면 로그인이 "요청 한도" 오류로 실패해요. 앞단 프록시에서 `/v1/auth/login`·`/v1/auth/callback`에 IP별 요청 제한을 걸어, 한 사용자가 한도를 다 쓰지 못하게 하세요.
+- **단일 인스턴스**: CLI 인계 코드와 사용한 `state`, 갱신 직후 유예 정보는 Relay 프로세스 메모리에 있고, `auth-sessions.json`은 한 프로세스만 써요. Relay를 여러 개로 늘리거나 재시작하는 동안 진행 중인 로그인은 실패할 수 있어요(다시 로그인하면 돼요).
 
 ### 운영 (NS Account 어댑터)
 
@@ -206,7 +209,7 @@ KillSignal=SIGTERM
 
 1. 호스트가 출력한 링크를 휴대폰·브라우저에서 열어요(QR로 옮겨도 돼요).
 2. 화면의 **호스트 지문**이 호스트 터미널의 지문과 같은지 확인해요.
-3. 운영(NS Account 계정 연결)에서는 "페어링"을 누르면 NS Account 로그인으로 이동했다가 돌아와요. 돌아온 뒤 지문을 다시 확인하고 "페어링"을 한 번 더 누르세요. 페어링 링크는 그 탭의 sessionStorage에만 잠시 보관했다가 바로 지워요. 어댑터 방식 Relay에서는 NS Account 토큰을 입력해요.
+3. 운영(NS Account 계정 연결)에서는 "페어링"을 누르면 NS Account 로그인으로 이동했다가 돌아와요. 돌아온 뒤 지문을 다시 확인하고 "페어링"을 한 번 더 누르세요. 로그인하는 동안 페어링 링크는 그 탭의 sessionStorage에 최대 10분 보관하고, 돌아오면 바로 지워요(10분이 지나면 쓰지 않고 버려요). 어댑터 방식 Relay에서는 NS Account 토큰을 입력해요.
    - 접속할 때 Relay가 저장된 access 토큰을 거부하면, Web은 `POST /v1/auth/refresh`로 새 토큰을 받아 다시 연결해요(`RemoteClient`의 `refreshToken` / `onTokenRefreshed`). 갱신 토큰까지 만료되면 상단의 "NS Account 로그인" 버튼으로 다시 로그인해요. 기기 등록은 그대로 유지돼요.
    - "연결" 패널의 "NS Account 로그아웃"은 이 브라우저의 로그인을 Relay에서 해제해요.
 4. 홈 화면에 추가하면 PWA로 실행돼요. 기기 키는 브라우저 IndexedDB에 추출 불가 키로 저장돼요.
@@ -220,6 +223,7 @@ KillSignal=SIGTERM
 - [ ] Relay는 TLS 뒤, 루프백 바인딩
 - [ ] `CVP_RELAY_ENV` 미설정(운영) 및 NS Account 계정 연결(서비스 등록·redirect_uri·서비스 키) 또는 어댑터 검증 완료
 - [ ] `CVP_NS_ACCOUNT_SERVICE_KEY`, `CVP_RELAY_SESSION_SECRET`은 Relay 환경에만, 권한 제한해 보관
+- [ ] 계정 연결 Relay는 단일 인스턴스로 운영하고, 앞단 프록시에서 `/v1/auth/login`·`/v1/auth/callback`에 IP별 요청 제한 적용(NS Account 교환 한도 분당 10회)
 - [ ] Relay 환경에 공급자 자격 증명 없음
 - [ ] 호스트 `~/.cvp/remote/` 권한 0700/0600 유지(호스트 신원 키 포함)
 - [ ] 감사 로그 주기적 `cvp remote audit verify`
