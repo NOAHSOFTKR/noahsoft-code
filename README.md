@@ -279,6 +279,21 @@ Bracketed Paste를 지원하는 터미널에서는 여러 줄 붙여넣기를 �
 
 세션 기록은 SDK가 `~/.cvp/agent/projects/` 아래에 저장하고, `listSessions()`, `resume` 옵션으로 목록 조회와 재개를 합니다. 세션별 사용량 원장은 `~/.cvp/usage/<session-id>.json`에 저장됩니다.
 
+## 원격 제어 (Remote Control)
+
+실행 중인 `cvp` 세션을 휴대폰·태블릿·다른 PC의 브라우저에서 실시간으로 확인하고 제어합니다. 모델 호출과 명령 실행은 호스트에서만 일어나고, Relay는 종단간 암호화된 메시지만 중계합니다(API Key·WIF 자격 증명은 Relay로 가지 않습니다).
+
+```bash
+cvp --auth api-key remote-control      # 헤드리스 호스트(세션 유지·재시작 복구)
+cvp --auth wif -c --remote             # 이어서 하는 대화형 세션을 원격에 연결
+cvp relay serve                        # Relay + Remote Web(PWA)
+cvp remote login                       # 호스트를 NS Account로 Relay에 로그인(토큰 자동 갱신)
+```
+
+운영 Relay는 NS Account에 서비스로 등록해 계정 연결(Service Account Linking)로 사용자를 확인합니다. 기기는 Web에서 NS Account로 로그인하고, 호스트는 `cvp remote login`으로 로그인합니다.
+
+대화형 세션 안에서는 `/remote start`, `/remote status`, `/remote pair`, `/remote stop`을 씁니다. 원격에서는 프롬프트·대기열·Steer·중단·긴급 중지·도구 승인(1회 허용/거부)·작업·비용·Git diff를 다룰 수 있고, 권한 모드는 낮추기만 할 수 있습니다. 자세한 내용은 [배포 가이드](docs/remote-control/DEPLOYMENT.md)와 [프로토콜](docs/remote-control/PROTOCOL.md)을 보세요.
+
 ## 테스트
 
 ```bash

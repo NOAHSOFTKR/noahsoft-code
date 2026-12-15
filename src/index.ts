@@ -35,6 +35,11 @@ ${chalk.bold('사용법')}
   cvp verify [model-id]            API 키·조직·모델 접근 검증
   cvp auth login | refresh | status | verify [model-id]
   cvp sessions                     저장된 세션 목록
+  cvp remote-control [--relay <url>] [--pair] [--grant view,control,approve[,admin]]
+                                   원격 제어 호스트 실행(헤드리스, 터미널을 닫아도 세션 유지)
+  cvp remote devices | revoke <id> | audit [verify]   원격 기기·감사 로그 관리
+  cvp remote login [--relay <url>] | logout          Relay에 NS Account로 로그인(호스트 토큰 자동 갱신)
+  cvp relay serve [--port N] [--host H] [--data dir] | relay dev-token <account>
   cvp profile save <name>           현재 실행 설정 저장 (같은 이름은 갱신)
   cvp profile list | show <name> | delete <name>
   cvp profile run <name>            저장 설정으로 실행 (명령행 옵션으로 덮어쓰기)
@@ -53,6 +58,7 @@ ${chalk.bold('옵션')}
       --permission-mode <m> 권한 모드: default | acceptEdits | plan | bypass | fullbypass (CVP_PERMISSION_MODE)
       --supervised      fullbypass 실행 시 24시간 감독 중임을 명시적으로 확인
       --cwd <dir>        작업 디렉터리
+      --remote           대화형 세션을 원격 제어에 연결(/remote start 와 같음, --relay <url>)
       --raw              Markdown 렌더링 없이 원문 스트리밍
       --json             (-p) 결과를 JSON 으로 출력
   -y, --yes              (models --verify) 확인 질문 생략
@@ -354,6 +360,13 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: {
       auth: { type: 'string' },
+      remote: { type: 'boolean' },
+      relay: { type: 'string' },
+      pair: { type: 'boolean' },
+      grant: { type: 'string' },
+      port: { type: 'string' },
+      host: { type: 'string' },
+      data: { type: 'string' },
       print: { type: 'string', short: 'p' },
       model: { type: 'string', short: 'm' },
       effort: { type: 'string' },
@@ -399,6 +412,14 @@ async function main(): Promise<void> {
   }
   // Allow repairing invalid input settings without first resolving them.
   if (positionals[0] === 'config') return cmdConfig(positionals.slice(1));
+  // The relay and offline device administration never touch model credentials.
+  if (positionals[0] === 'relay' || positionals[0] === 'remote') {
+    const remoteCli = await import('./remote/cli.js');
+    try {
+      if (positionals[0] === 'relay') return await remoteCli.runRelayCommand(positionals.slice(1), { port: values.port, host: values.host, data: values.data });
+      return await remoteCli.runRemoteAdmin(positionals.slice(1), { relay: values.relay });
+    } catch (err) { fail((err as Error).message, 2); }
+  }
   let cfg: ResolvedConfig;
   try {
     cfg = resolveConfig({ supervised: values.supervised, subagentTools: values['subagent-tools'], model: values.model, effort: values.effort, budget, permissionMode: values['permission-mode'], cwd: process.cwd() }, profile);
@@ -445,12 +466,16 @@ async function main(): Promise<void> {
     }
     case undefined:
       break;
+    case 'remote-control':
+      if (rest.length) fail('사용법: cvp remote-control [--relay <url>] [--pair] [--grant view,control,approve,admin]');
+      break;
     default:
       if (values.print === undefined) fail(`알 수 없는 명령: ${cmd}\n${USAGE}`);
   }
 
   if (cfg.permissionMode === 'fullbypass' && !cfg.supervised) fail('fullbypass는 24시간 감독 확인이 필요합니다. --supervised를 명시하세요.');
 
+  if (values.remote && (values.print !== undefined || cmd === 'remote-control')) fail('--remote는 대화형 세션에서 사용합니다. 헤드리스 호스트는 cvp remote-control 을 사용하세요.', 2);
   if (values.print !== undefined) {
     if (mode === 'wif') fail('WIF는 대화형 세션에서 사용할 수 있습니다.', 3);
     let prompt = values.print;
@@ -461,13 +486,28 @@ async function main(): Promise<void> {
 
   const auth = requireAuth(mode, cfg.expectedOrgId);
   const model = requireModel(cfg);
+  if (cmd === 'remote-control') {
+    const { runRemoteControl } = await import('./remote/cli.js');
+    const base = { cfg, model, relay: values.relay, pair: !!values.pair, grant: values.grant };
+    try {
+      if (auth.mode === 'wif') {
+        if (auth.identity.provider !== 'gcp') fail('원격 제어 WIF는 CVP_WIF_PROVIDER=gcp에서 사용할 수 있습니다.', 3);
+        const federation = await openAgentFederation(auth, message => process.stderr.write(ui.warn(`\n${message}\n`)));
+        try { await runRemoteControl({ ...base, auth: { federation: federation.env }, authMode: 'wif', federationStatus: federation.status }); }
+        finally { await federation.close(); }
+      } else {
+        await runRemoteControl({ ...base, auth: { apiKey: auth.apiKey }, authMode: 'api-key' });
+      }
+    } catch (err) { fail((err as Error).message, 2); }
+    return;
+  }
   const { runRepl } = await import('./repl.js');
-  const options = { cfg, model, resume: values.resume, continueLast: values.continue, raw: !!values.raw };
+  const options = { cfg, model, resume: values.resume, continueLast: values.continue, raw: !!values.raw, remote: values.remote ? { relay: values.relay } : undefined };
   if (auth.mode === 'wif') {
     if (auth.identity.provider !== 'gcp') fail('대화형 WIF는 CVP_WIF_PROVIDER=gcp에서 사용할 수 있습니다.', 3);
     const federation = await openAgentFederation(auth, message => process.stderr.write(ui.warn(`\n${message}\n`)));
     try {
-      await runRepl({ ...options, wif: auth, federation: federation.env });
+      await runRepl({ ...options, wif: auth, federation: federation.env, federationStatus: federation.status });
     } finally {
       await federation.close();
     }
