@@ -97,8 +97,8 @@ test('cvp --auth api-key remote-control: 원격 프롬프트 → 실제 SDK 도�
     child.kill('SIGTERM');
     await new Promise(r => child.once('close', r));
   }
-  // Clean shutdown persisted the session for the next start.
-  assert.ok(fs.existsSync(path.join(ws.home, 'remote', 'host-state.json')));
+  // Clean shutdown persisted the session for the next start (Windows has no graceful SIGTERM).
+  if (process.platform !== 'win32') assert.ok(fs.existsSync(path.join(ws.home, 'remote', 'host-state.json')));
 });
 
 test('cvp --remote(REPL 연결 세션): 원격 프롬프트 실행과 터미널·원격 승인 경쟁', async () => {
