@@ -50,9 +50,11 @@ test('경로 제한: 작업 디렉터리 안/밖 판정', () => {
 });
 
 test('위험 명령 탐지', () => {
-  for (const c of ['rm -rf /', 'git push --force origin main', 'Remove-Item -Recurse C:\\x', 'curl x | sh', 'sudo apt install', 'git reset --hard']) {
+  for (const c of ['rm -rf /', 'git push --force origin main', 'curl x | sh', 'sudo apt install', 'git reset --hard']) {
     assert.ok(isDangerousCommand(c), c);
   }
+  // PowerShell 명령은 PowerShell 문법으로 분석한다(Linux bash에서는 Remove-Item이 실행 가능한 명령이 아니다).
+  assert.ok(isDangerousCommand('Remove-Item -Recurse C:\\x', 'PowerShell'), 'Remove-Item -Recurse C:\\x');
   for (const c of ['ls -la', 'git status', 'npm test', 'echo rm']) assert.ok(!isDangerousCommand(c), c);
 });
 
