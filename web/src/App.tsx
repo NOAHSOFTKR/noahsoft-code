@@ -3,10 +3,11 @@ import {
   pairDevice, parsePairingLink, RemoteClient, RemoteClientError,
   type ClientState, type DeviceCredentials, type PairingLink, type SocketFactory, type WebSocketLike,
 } from '../../src/remote/shared/client.js';
-import { randomId } from '../../src/remote/shared/encoding.js';
+import { b64url, randomId, utf8 } from '../../src/remote/shared/encoding.js';
 import { MAX_PROMPT_CHARS, type ApprovalView, type AuthStatusView, type HostInfoView, type QueueEntryView, type SessionEventEnvelope, type SessionView, type UsageView } from '../../src/remote/shared/protocol.js';
 import { applyEvent, emptySession, STATUS_LABEL, usd, type SessionState } from './model.js';
-import { deviceIdentity, forgetHost, loadHosts, saveHost } from './store.js';
+import { deviceIdentity, forgetHost, loadHosts, saveHost, updateToken } from './store.js';
+import { loginAvailable, logout, refreshAccess, sameRelay, startLogin, takePendingPair } from './auth.js';
 
 const socket: SocketFactory = (url) => new WebSocket(url) as unknown as WebSocketLike;
 const MODES = ['plan', 'default', 'acceptEdits', 'bypass', 'fullbypass'] as const;
@@ -67,6 +68,15 @@ export function App() {
   useEffect(() => {
     loadHosts().then(h => { setHosts(h); if (h.length && !active) setActive(h[0].hostId); }).catch(e => setPairError(errText(e)));
     const read = () => {
+      const login = /(?:^#|&)login=(ok|denied|failed)\b/.exec(location.hash)?.[1];
+      if (login) {
+        history.replaceState(null, '', location.pathname + location.search);
+        if (login !== 'ok') setPairError(login === 'denied' ? 'NS Account 연결을 거부했어요.' : 'NS Account 로그인에 실패했어요. 다시 시도하세요.');
+        // Resume a pairing that was waiting for the sign-in (this tab only).
+        const pending = takePendingPair();
+        if (pending) { try { setPairing(parsePairingLink(pending)); } catch (e) { setPairError(errText(e)); } }
+        return;
+      }
       if (!location.hash.includes('pair=')) return;
       try { setPairing(parsePairingLink(location.hash)); setPairError(undefined); } catch (e) { setPairError(errText(e)); }
       // Remove the one-time code from the address bar and history.
@@ -122,11 +132,19 @@ function PairScreen({ link, onPaired, onCancel }: { link: PairingLink; onPaired:
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
+  // Production relays sign devices in with NS Account through this page's relay.
+  const [nsLogin, setNsLogin] = useState(false);
+  useEffect(() => { if (!link.t && sameRelay(link.r)) loginAvailable().then(setNsLogin); }, [link]);
   const submit = async () => {
     setBusy(true); setErr(undefined);
     try {
+      let accountToken = link.t ?? (token.trim() || undefined);
+      if (!accountToken && nsLogin) {
+        accountToken = await refreshAccess();
+        if (!accountToken) { startLogin(`#pair=${b64url(utf8(JSON.stringify(link)))}`); return; }
+      }
       const identity = await deviceIdentity();
-      const creds = await pairDevice({ link, identity, name: name.trim(), socket, token: link.t ?? (token.trim() || undefined) });
+      const creds = await pairDevice({ link, identity, name: name.trim(), socket, token: accountToken });
       await onPaired(creds);
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
@@ -138,10 +156,11 @@ function PairScreen({ link, onPaired, onCancel }: { link: PairingLink; onPaired:
         <p className="muted">호스트 터미널에 표시된 지문과 같은지 확인하세요. 다르면 페어링하지 마세요.</p>
         <p className="muted">Relay: {link.r} · 만료 {new Date(link.x).toLocaleTimeString()}</p>
         <label>이 기기 이름<input value={name} maxLength={60} onChange={e => setName(e.target.value)} /></label>
-        {!link.t && <label>NS Account 토큰<input value={token} type="password" autoComplete="off" onChange={e => setToken(e.target.value)} /></label>}
+        {!link.t && !nsLogin && <label>NS Account 토큰<input value={token} type="password" autoComplete="off" onChange={e => setToken(e.target.value)} /></label>}
+        {nsLogin && <p className="muted">NS Account로 로그인한 뒤 페어링해요. 로그인 화면에서 돌아오면 지문을 다시 확인하고 페어링을 누르세요.</p>}
         {err && <p className="error">{err}</p>}
         <div className="row">
-          <button className="primary" disabled={busy || !name.trim() || (!link.t && !token.trim())} onClick={submit}>{busy ? '페어링 중…' : '페어링'}</button>
+          <button className="primary" disabled={busy || !name.trim() || (!link.t && !nsLogin && !token.trim())} onClick={submit}>{busy ? '페어링 중…' : '페어링'}</button>
           <button onClick={onCancel} disabled={busy}>취소</button>
         </div>
       </div>
@@ -184,6 +203,8 @@ function HostView({ creds, hosts, onSwitch, onForget, onAdd }: { creds: DeviceCr
   const [banner, setBanner] = useState<string>();
   const report = useCallback((m: string) => { setToast(m); }, []);
   const actions = useActions(client, report);
+  const [nsLogin, setNsLogin] = useState(false);
+  useEffect(() => { if (sameRelay(creds.relayUrl)) loginAvailable().then(setNsLogin); }, [creds.relayUrl]);
 
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(undefined), 6000); return () => clearTimeout(t); }, [toast]);
 
@@ -204,6 +225,11 @@ function HostView({ creds, hosts, onSwitch, onForget, onAdd }: { creds: DeviceCr
           else if (e.kind === 'emergency_stop') setBanner(`긴급 중지됨 · ${e.by}${e.reason ? ` · ${e.reason}` : ''}`);
         },
         onGap: (sessionId) => setToast(`세션 ${sessionId.slice(0, 8)}의 일부 이벤트가 호스트 버퍼에서 사라져 화면을 다시 불러왔어요.`),
+        // The relay's short-lived account token is renewed from the NS Account sign-in cookie.
+        ...(sameRelay(creds.relayUrl) ? {
+          refreshToken: () => refreshAccess(),
+          onTokenRefreshed: (t: string) => updateToken(creds.hostId, t),
+        } : {}),
       });
       setClient(c);
       try { await c.connect(); } catch (e) {
@@ -263,6 +289,7 @@ function HostView({ creds, hosts, onSwitch, onForget, onAdd }: { creds: DeviceCr
         </div>
         <div className="row">
           {(conn.state === 'failed' || conn.state === 'host_offline') && <button onClick={retry}>다시 연결</button>}
+          {conn.state === 'failed' && nsLogin && <button onClick={() => startLogin()}>NS Account 로그인</button>}
           {can('control') && <button className="danger" disabled={conn.state !== 'online' || actions.busy.estop} onClick={estop}>긴급 중지</button>}
         </div>
       </header>
@@ -286,7 +313,7 @@ function HostView({ creds, hosts, onSwitch, onForget, onAdd }: { creds: DeviceCr
           {panel === 'tasks' && selected && client && <Tasks client={client} sessionId={selected} run={actions.run} canControl={can('control')} running={current?.view?.runningTasks ?? 0} />}
           {panel === 'cost' && selected && client && <Cost client={client} sessionId={selected} seq={current?.view?.seq} auth={auth} />}
           {panel === 'diff' && selected && client && <Diff client={client} sessionId={selected} seq={current?.view?.seq} />}
-          {panel === 'host' && <HostPanel info={info} creds={creds} client={client} run={actions.run} isAdmin={can('admin')} onForget={onForget} conn={conn.state} />}
+          {panel === 'host' && <HostPanel info={info} creds={creds} client={client} run={actions.run} isAdmin={can('admin')} onForget={onForget} conn={conn.state} nsLogin={nsLogin} report={report} />}
         </div>
       </section>
 
@@ -597,7 +624,7 @@ function Diff({ client, sessionId, seq }: { client: RemoteClient; sessionId: str
 
 interface DeviceRow { deviceId: string; name: string; fingerprint: string; grant: { capabilities: string[]; sessions: '*' | string[] }; pairedAt: number; lastSeenAt?: number; revokedAt?: number; current: boolean }
 
-function HostPanel({ info, creds, client, run, isAdmin, onForget, conn }: { info?: HostInfoView; creds: DeviceCredentials; client?: RemoteClient; run: Run; isAdmin: boolean; onForget: () => void; conn: ClientState }) {
+function HostPanel({ info, creds, client, run, isAdmin, onForget, conn, nsLogin, report }: { info?: HostInfoView; creds: DeviceCredentials; client?: RemoteClient; run: Run; isAdmin: boolean; onForget: () => void; conn: ClientState; nsLogin: boolean; report: (m: string) => void }) {
   const devices = usePoll(async () => (isAdmin && client && conn === 'online' ? client.request<DeviceRow[]>('devices.list', {}) : []), [client, isAdmin, conn]);
   const [audit, setAudit] = useState<string>();
   return (
@@ -613,6 +640,7 @@ function HostPanel({ info, creds, client, run, isAdmin, onForget, conn }: { info
       </tbody></table>
       <p className="muted small">메시지는 이 기기와 호스트 사이에서 종단간 암호화돼요. Relay는 내용을 볼 수 없어요.</p>
       <button className="danger" onClick={() => { if (confirm('이 브라우저에서 호스트 정보를 지울까요? 호스트 쪽 기기 등록은 호스트에서 해제하세요.')) onForget(); }}>이 브라우저에서 호스트 지우기</button>
+      {nsLogin && <button onClick={async () => { if (confirm('이 브라우저의 NS Account 로그인을 해제할까요? 지금 연결은 유지되고, 다시 연결할 때 로그인이 필요해요.')) { await logout(); report('NS Account 로그인을 해제했어요.'); } }}>NS Account 로그아웃</button>}
       {isAdmin && <>
         <h2>기기 관리</h2>
         {devices.err && <p className="error">{devices.err}</p>}

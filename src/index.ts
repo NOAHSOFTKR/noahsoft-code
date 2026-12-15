@@ -38,6 +38,7 @@ ${chalk.bold('사용법')}
   cvp remote-control [--relay <url>] [--pair] [--grant view,control,approve[,admin]]
                                    원격 제어 호스트 실행(헤드리스, 터미널을 닫아도 세션 유지)
   cvp remote devices | revoke <id> | audit [verify]   원격 기기·감사 로그 관리
+  cvp remote login [--relay <url>] | logout          Relay에 NS Account로 로그인(호스트 토큰 자동 갱신)
   cvp relay serve [--port N] [--host H] [--data dir] | relay dev-token <account>
   cvp profile save <name>           현재 실행 설정 저장 (같은 이름은 갱신)
   cvp profile list | show <name> | delete <name>
@@ -416,7 +417,7 @@ async function main(): Promise<void> {
     const remoteCli = await import('./remote/cli.js');
     try {
       if (positionals[0] === 'relay') return await remoteCli.runRelayCommand(positionals.slice(1), { port: values.port, host: values.host, data: values.data });
-      return remoteCli.runRemoteAdmin(positionals.slice(1));
+      return await remoteCli.runRemoteAdmin(positionals.slice(1), { relay: values.relay });
     } catch (err) { fail((err as Error).message, 2); }
   }
   let cfg: ResolvedConfig;

@@ -37,6 +37,9 @@ export interface AccountTokenSource {
 
 export class AccountAuthError extends Error {}
 
+/** The account sign-in is gone (expired, signed out or revoked): retrying will not help until the user signs in again. */
+export class AccountReauthRequired extends AccountAuthError {}
+
 export type RelayEnvironment = 'development' | 'production';
 
 export function relayEnvironment(env: NodeJS.ProcessEnv = process.env): RelayEnvironment {
@@ -216,6 +219,11 @@ export async function createRelayVerifier(env: NodeJS.ProcessEnv = process.env):
   return NsAccountVerifier.load(env.CVP_NS_ACCOUNT_ADAPTER?.trim());
 }
 
+/** True when the environment names the host's account token explicitly (it then wins over `cvp remote login`). */
+export function hasExplicitHostToken(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.CVP_NS_ACCOUNT_TOKEN_PROVIDER?.trim() || env.CVP_REMOTE_ACCOUNT_TOKEN?.trim() || env.CVP_REMOTE_DEV_ACCOUNT?.trim());
+}
+
 /**
  * Host side token: an NS Account token provider module (refreshable), a fixed NS Account token
  * supplied by the operator, or a development token.
@@ -234,5 +242,5 @@ export async function createHostTokenSource(env: NodeJS.ProcessEnv = process.env
   if (env.CVP_REMOTE_DEV_ACCOUNT) {
     return new DevAccountAuth(env.CVP_RELAY_DEV_SECRET, { env, accountId: env.CVP_REMOTE_DEV_ACCOUNT.trim(), subject: 'host' });
   }
-  throw new Error('Relay 계정 토큰이 없습니다. CVP_NS_ACCOUNT_TOKEN_PROVIDER(NS Account 토큰 공급 모듈) 또는 CVP_REMOTE_ACCOUNT_TOKEN(NS Account)을 설정하거나, 개발 환경에서는 CVP_RELAY_ENV=development, CVP_REMOTE_DEV_ACCOUNT, CVP_RELAY_DEV_SECRET을 설정하세요.');
+  throw new Error('Relay 계정 토큰이 없습니다. cvp remote login 으로 로그인하거나, CVP_NS_ACCOUNT_TOKEN_PROVIDER(NS Account 토큰 공급 모듈) 또는 CVP_REMOTE_ACCOUNT_TOKEN(NS Account)을 설정하거나, 개발 환경에서는 CVP_RELAY_ENV=development, CVP_REMOTE_DEV_ACCOUNT, CVP_RELAY_DEV_SECRET을 설정하세요.');
 }

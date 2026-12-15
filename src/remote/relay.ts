@@ -11,6 +11,7 @@ import { z } from 'zod';
 import type { AccountIdentity, AccountVerifier } from './account.js';
 import { AuditLog } from './audit.js';
 import { readJson, writePrivateJson } from './fsutil.js';
+import type { NsAccountLinkEndpoints } from './ns-link.js';
 import { transcript, verify } from './shared/crypto.js';
 import { MAX_FRAME_CHARS, RelayAuth, RelayChallengeResponse, RelayFromHost, RelayFromPeer, type RelayToClient } from './shared/protocol.js';
 
@@ -55,6 +56,8 @@ interface Conn {
 
 export interface RelayOptions {
   verifier: AccountVerifier;
+  /** NS Account sign-in endpoints (/v1/auth/*). Without them those paths answer 404. */
+  auth?: NsAccountLinkEndpoints;
   dataDir?: string;
   webRoot?: string;
   /** Allowed browser origins for WebSocket upgrades. Same-origin is always allowed. */
@@ -96,6 +99,7 @@ export class RelayServer {
       this.registry = parsed.data;
     }
     this.audit = new AuditLog(o.dataDir ? path.join(o.dataDir, 'relay-audit.log') : undefined);
+    o.auth?.bind({ audit: this.audit, originAllowed: req => this.originAllowed(req) });
     this.server = http.createServer((req, res) => this.serveHttp(req, res));
     this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_CHARS + 4096 });
     this.server.on('upgrade', (req, socket, head) => {
@@ -168,8 +172,14 @@ export class RelayServer {
       'permissions-policy': 'camera=(), microphone=(), geolocation=()',
       'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     };
-    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, headers); res.end(); return; }
     const url = new URL(req.url ?? '/', 'http://relay');
+    if (url.pathname.startsWith('/v1/auth/')) {
+      if (this.o.auth) { void this.o.auth.handle(req, res, headers, url); return; }
+      res.writeHead(404, { ...headers, 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ error: 'not_found' }));
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, headers); res.end(); return; }
     if (url.pathname === '/healthz') {
       res.writeHead(200, { ...headers, 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify({ ok: true, connections: this.conns.size, hosts: this.hosts.size }));

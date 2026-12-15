@@ -1,7 +1,8 @@
 // Assembles the host side of Remote Control: identity, device store, session manager and
 // relay connector. Used by `cvp remote-control` (headless) and by the REPL (`--remote`, `/remote`).
 import type { ResolvedConfig } from '../../config.js';
-import { createHostTokenSource, type AccountTokenSource } from '../account.js';
+import { createHostTokenSource, hasExplicitHostToken, type AccountTokenSource } from '../account.js';
+import { RelaySessionTokenSource } from './account-session.js';
 import type { AuthStatusView, SessionEventEnvelope } from '../shared/protocol.js';
 import { RemoteConnector, type PairingOffer } from './connector.js';
 import { DeviceStore, HostIdentity, type DeviceGrant } from './devices.js';
@@ -63,7 +64,9 @@ export class RemoteHost {
 
   static async start(o: RemoteHostOptions): Promise<RemoteHost> {
     const dir = o.stateDir ?? remoteHome();
-    const tokens = o.tokens ?? await createHostTokenSource();
+    const tokens = o.tokens
+      ?? (hasExplicitHostToken() ? undefined : RelaySessionTokenSource.load(dir, o.relayUrl))
+      ?? await createHostTokenSource();
     const identity = await HostIdentity.load(dir);
     const devices = new DeviceStore(dir);
     const monitor = new AuthMonitor(o.authMode, o.federationStatus);

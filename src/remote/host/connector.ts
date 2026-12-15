@@ -2,7 +2,7 @@
 // each device connection and hands decrypted requests to the controller.
 import { randomBytes } from 'node:crypto';
 import WebSocket from 'ws';
-import { DevAccountAuth, type AccountTokenSource } from '../account.js';
+import { AccountReauthRequired, DevAccountAuth, type AccountTokenSource } from '../account.js';
 import { ChannelError, hostAccept, hostPairAccept, NonceCache, parseFrame, type SecureChannel } from '../shared/channel.js';
 import { fingerprint } from '../shared/crypto.js';
 import { b64url, utf8 } from '../shared/encoding.js';
@@ -108,6 +108,9 @@ export class RemoteConnector {
     this.o.tokens.getToken().then(token => this.openSocket(token), (error) => {
       if (this.stopped) return;
       this.lastError = `계정 토큰을 가져오지 못했습니다: ${(error as Error).message}`;
+      this.log(this.lastError);
+      // A sign-in that is gone needs the user (cvp remote login); retrying cannot fix it.
+      if (error instanceof AccountReauthRequired) { this.state = 'rejected'; this.stopped = true; return; }
       this.state = 'offline';
       this.scheduleReconnect();
     });

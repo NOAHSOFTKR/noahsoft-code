@@ -13,6 +13,8 @@ import { DeviceStore, parseGrant } from './host/devices.js';
 import { RemoteHost, type FederationStatus } from './host/index.js';
 import { remoteHome } from './host/manager.js';
 import { RelayServer, scrubProviderSecrets } from './relay.js';
+import { createRelayAuth } from './ns-link.js';
+import { loginWithRelay, logoutFromRelay } from './host/account-session.js';
 
 export function resolveRelayUrl(flag?: string): string {
   const value = flag ?? process.env.CVP_REMOTE_RELAY_URL?.trim() ?? loadFileConfig().remoteRelayUrl;
@@ -115,18 +117,18 @@ export async function runRelayCommand(args: string[], flags: { port?: string; ho
   if (env === 'development' && !loopback && process.env.CVP_RELAY_DEV_ALLOW_LAN !== '1') {
     throw new Error('개발용 Relay는 루프백 주소에서만 실행합니다. 같은 네트워크 테스트가 필요하면 CVP_RELAY_DEV_ALLOW_LAN=1을 명시하세요.');
   }
-  const verifier = await createRelayVerifier();
   const port = flags.port === undefined ? 8787 : Number(flags.port);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--port 값이 올바르지 않습니다.');
   const dataDir = path.resolve(flags.data ?? process.env.CVP_RELAY_DATA_DIR ?? path.join(remoteHome(), 'relay'));
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const { verifier, endpoints } = await createRelayAuth(process.env, dataDir, createRelayVerifier);
   const origins = process.env.CVP_RELAY_ALLOWED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean);
   const pendingCap = process.env.CVP_RELAY_MAX_PENDING_PER_ADDRESS?.trim();
   const maxPendingPerAddress = pendingCap ? Number(pendingCap) : undefined;
   if (maxPendingPerAddress !== undefined && (!Number.isInteger(maxPendingPerAddress) || maxPendingPerAddress < 1)) throw new Error('CVP_RELAY_MAX_PENDING_PER_ADDRESS에는 1 이상의 정수가 필요합니다.');
-  const relay = new RelayServer({ verifier, dataDir, allowedOrigins: origins, maxPendingPerAddress });
+  const relay = new RelayServer({ verifier, auth: endpoints, dataDir, allowedOrigins: origins, maxPendingPerAddress });
   const { url } = await relay.listen(port, hostname);
-  process.stdout.write(`${chalk.bold.cyan('CVP Remote Relay')} ${url}  (${env === 'development' ? ui.warn('개발용 인증 — 운영 사용 금지') : 'NS Account 인증'})\n` +
+  process.stdout.write(`${chalk.bold.cyan('CVP Remote Relay')} ${url}  (${env === 'development' ? ui.warn('개발용 인증 — 운영 사용 금지') : endpoints ? `NS Account 계정 연결 · 콜백 ${endpoints.callbackUrl}` : 'NS Account 인증'})\n` +
     ui.dim(`데이터: ${dataDir}\nRelay는 암호화된 프레임만 중계하며 세션 내용과 공급자 자격 증명을 볼 수 없습니다.\n`));
   const stop = async () => { await relay.close(); process.exit(0); };
   process.on('SIGINT', () => void stop());
@@ -134,8 +136,8 @@ export async function runRelayCommand(args: string[], flags: { port?: string; ho
   await new Promise(() => undefined);
 }
 
-/** `cvp remote devices | revoke <id> | audit [verify]` — offline host administration. */
-export function runRemoteAdmin(args: string[]): void {
+/** `cvp remote devices | revoke <id> | audit [verify] | login | logout` — offline host administration. */
+export async function runRemoteAdmin(args: string[], flags: { relay?: string } = {}): Promise<void> {
   const [sub, arg] = args;
   const dir = remoteHome();
   const store = new DeviceStore(dir);
@@ -164,7 +166,17 @@ export function runRemoteAdmin(args: string[]): void {
       process.stdout.write(fs.readFileSync(file, 'utf8').trimEnd().split('\n').slice(-50).join('\n') + '\n');
       return;
     }
+    case 'login': {
+      if (arg) throw new Error('사용법: cvp remote login [--relay <url>]');
+      const { accountId } = await loginWithRelay(resolveRelayUrl(flags.relay), dir, s => process.stdout.write(s));
+      process.stdout.write(ui.ok(`NS Account로 로그인했습니다(계정 ${accountId}). 이제 cvp remote-control 또는 --remote를 실행하세요.\n`));
+      return;
+    }
+    case 'logout':
+      if (arg) throw new Error('사용법: cvp remote logout');
+      process.stdout.write(await logoutFromRelay(dir) ? ui.ok('Relay 로그인을 해제했습니다.\n') : '로그인되어 있지 않습니다.\n');
+      return;
     default:
-      throw new Error('사용법: cvp remote devices | revoke <deviceId> | audit [verify]');
+      throw new Error('사용법: cvp remote devices | revoke <deviceId> | audit [verify] | login [--relay <url>] | logout');
   }
 }

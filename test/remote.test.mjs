@@ -25,6 +25,10 @@ const { SecureChannel } = await import('../dist/remote/shared/channel.js');
 const { AuditLog } = await import('../dist/remote/audit.js');
 const { makeCanUseTool } = await import('../dist/permissions.js');
 const { resolveConfig } = await import('../dist/config.js');
+const { RelaySessions, NsAccountLinkEndpoints, nsAccountExchange, createRelayAuth } = await import('../dist/remote/ns-link.js');
+const { loginWithRelay, logoutFromRelay, RelaySessionTokenSource, accountSessionFile } = await import('../dist/remote/host/account-session.js');
+const { AccountReauthRequired } = await import('../dist/remote/account.js');
+const http = await import('node:http');
 
 const SECRET = 'test-dev-secret-0123456789abcdef0123456789abcdef';
 const API_KEY = 'sk-ant-api03-REMOTE-TEST-SECRET-KEY-000000000000';
@@ -643,4 +647,232 @@ test('기기: 계정 토큰 거부 시 refreshToken으로 한 번 갱신 후 재
   failing.o.creds.token = 'cvpdev.invalid.token';
   failing.dropConnection();
   await waitFor(() => failing.state === 'failed', 10_000, 'client failed');
+});
+
+// ---------------------------------------------------------------------------
+// NS Account Service Account Linking (relay-issued sessions)
+// ---------------------------------------------------------------------------
+
+const SERVICE_KEY = 'nsk_test_service_key_0123456789';
+
+/** Stand-in for NS Account: authorize (auto-consent as `user`) and the server-side code exchange. */
+async function fakeNsAccount() {
+  const codes = new Map();
+  const ns = { user: 'cuser000000000000000001', deny: false, exchanges: 0, redirectUri: undefined };
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://ns');
+    if (req.method === 'GET' && url.pathname === '/account-links/authorize') {
+      if (url.searchParams.get('service') !== 'cvp-remote' || url.searchParams.get('redirect_uri') !== ns.redirectUri) { res.writeHead(400); res.end(); return; }
+      const target = new URL(ns.redirectUri);
+      target.searchParams.set('state', url.searchParams.get('state'));
+      if (ns.deny) target.searchParams.set('error', 'access_denied');
+      else { const code = randomUUID(); codes.set(code, ns.user); target.searchParams.set('code', code); }
+      res.writeHead(302, { location: target.toString() }); res.end(); return;
+    }
+    if (req.method === 'POST' && url.pathname === '/internal/account-links/exchange') {
+      ns.exchanges++;
+      let body = '';
+      for await (const c of req) body += c;
+      const { code, redirectUri } = JSON.parse(body);
+      if (req.headers['x-service-key'] !== SERVICE_KEY) { res.writeHead(401); res.end('{}'); return; }
+      const user = codes.get(code);
+      codes.delete(code);
+      if (!user || redirectUri !== ns.redirectUri) { res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"code":"INVALID_AUTHORIZATION_CODE"}'); return; }
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ userId: user })); return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  cleanups.push(() => new Promise(r => server.close(r)));
+  ns.url = `http://127.0.0.1:${server.address().port}`;
+  return ns;
+}
+
+async function freePort() {
+  const s = http.createServer();
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const port = s.address().port;
+  await new Promise(r => s.close(r));
+  return port;
+}
+
+async function startLinkedRelay(ns, o = {}) {
+  const port = await freePort();
+  const publicUrl = `http://127.0.0.1:${port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-relay-ns-'));
+  const cfg = { accountBaseUrl: ns.url, serviceName: 'cvp-remote', serviceKey: o.serviceKey ?? SERVICE_KEY, publicUrl, sessionSecret: 'relay-session-secret-0123456789abcdef0123' };
+  const sessions = new RelaySessions(cfg.sessionSecret, { dataDir, reuseGraceMs: o.reuseGraceMs });
+  const endpoints = new NsAccountLinkEndpoints(cfg, sessions, nsAccountExchange(cfg));
+  ns.redirectUri = endpoints.callbackUrl;
+  const relay = new RelayServer({ verifier: sessions, auth: endpoints, dataDir });
+  await relay.listen(port);
+  cleanups.push(() => relay.close());
+  return { relay, url: publicUrl, sessions, dataDir };
+}
+
+/** A minimal browser: manual redirects and a cookie jar for one origin. */
+function browser(origin) {
+  const jar = new Map();
+  const store = (res) => {
+    for (const c of res.headers.getSetCookie()) {
+      const [pair] = c.split(';');
+      const i = pair.indexOf('=');
+      const name = pair.slice(0, i); const value = pair.slice(i + 1);
+      if (/Max-Age=0/i.test(c) || !value) jar.delete(name); else jar.set(name, value);
+    }
+  };
+  const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+  return {
+    jar,
+    async get(url) {
+      const own = url.startsWith(origin);
+      const res = await fetch(url, { redirect: 'manual', headers: own && jar.size ? { cookie: cookie() } : {} });
+      if (own) store(res);
+      return res;
+    },
+    async post(pathname, headers = {}) {
+      const res = await fetch(origin + pathname, { method: 'POST', headers: { origin, 'content-type': 'application/json', ...(jar.size ? { cookie: cookie() } : {}), ...headers }, body: '{}' });
+      store(res);
+      return res;
+    },
+    /** Follows the sign-in redirects until they leave the relay → NS Account → relay loop. */
+    async follow(url) {
+      let res = await this.get(url);
+      for (let i = 0; i < 5 && res.status === 302; i++) {
+        const loc = res.headers.get('location');
+        if (loc.startsWith('/#')) return loc;
+        const next = new URL(loc, url).toString();
+        if (!next.startsWith(origin) && !next.startsWith(this.ns)) return next;
+        url = next;
+        res = await this.get(url);
+      }
+      return res.headers.get('location') ?? `status:${res.status}`;
+    },
+  };
+}
+
+test('NS Account 계정 연결: 웹 로그인 → httpOnly 갱신 쿠키 → access 토큰, 회전·재사용 탐지·로그아웃', async () => {
+  const ns = await fakeNsAccount();
+  const { url, sessions } = await startLinkedRelay(ns, { reuseGraceMs: 200 });
+  const b = browser(url); b.ns = ns.url;
+  const login = await b.get(`${url}/v1/auth/login`);
+  assert.equal(login.status, 302);
+  assert.match(login.headers.getSetCookie().join(), /cvp_login=.*HttpOnly; SameSite=Lax; Path=\/v1\/auth/);
+  assert.equal(await b.follow(`${url}/v1/auth/login`), '/#login=ok');
+  assert.match([...b.jar.keys()].join(), /cvp_refresh/);
+  assert.ok(!b.jar.has('cvp_login'), '1회용 로그인 쿠키 삭제');
+
+  const r1 = await b.post('/v1/auth/refresh');
+  assert.equal(r1.status, 200);
+  const t1 = await r1.json();
+  assert.equal(t1.refreshToken, undefined, '브라우저 응답 본문에는 갱신 토큰이 없음');
+  assert.equal((await sessions.verify(t1.accessToken)).accountId, ns.user);
+  assert.equal((await sessions.verify(t1.accessToken)).development, false);
+  // Cross-origin and non-relay tokens.
+  assert.equal((await b.post('/v1/auth/refresh', { origin: 'https://evil.example' })).status, 403);
+  await assert.rejects(sessions.verify(new DevAccountAuth(SECRET, { env }).mint(ns.user)), /Relay 로그인 토큰이 아닙니다/);
+
+  // Rotation: the previous cookie still works within the grace window (parallel tabs), access only.
+  const old = b.jar.get('cvp_refresh');
+  assert.equal((await b.post('/v1/auth/refresh')).status, 200);
+  assert.notEqual(b.jar.get('cvp_refresh'), old);
+  const current = b.jar.get('cvp_refresh');
+  const graceRes = await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { origin: url, cookie: `cvp_refresh=${old}`, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(graceRes.status, 200);
+  assert.equal(graceRes.headers.getSetCookie().length, 0);
+  // After the grace window the reused token signs the whole sign-in out.
+  await new Promise(r => setTimeout(r, 300));
+  const reuse = await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { origin: url, cookie: `cvp_refresh=${old}`, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(reuse.status, 401);
+  const after = await fetch(`${url}/v1/auth/refresh`, { method: 'POST', headers: { origin: url, cookie: `cvp_refresh=${current}`, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(after.status, 401, '재사용 탐지 후 같은 로그인의 최신 토큰도 무효');
+  await assert.rejects(sessions.verify(t1.accessToken), /로그아웃/);
+
+  // A new sign-in and logout.
+  const b2 = browser(url); b2.ns = ns.url;
+  assert.equal(await b2.follow(`${url}/v1/auth/login`), '/#login=ok');
+  const t2 = await (await b2.post('/v1/auth/refresh')).json();
+  assert.equal((await b2.post('/v1/auth/logout')).status, 204);
+  assert.equal((await b2.post('/v1/auth/refresh')).status, 401);
+  await assert.rejects(sessions.verify(t2.accessToken));
+});
+
+test('NS Account 계정 연결: state·쿠키 검증, 거부·교환 실패, 설정 검증', async () => {
+  const ns = await fakeNsAccount();
+  const { url } = await startLinkedRelay(ns);
+  // The callback must arrive in the browser that started the sign-in.
+  const a = browser(url); a.ns = ns.url;
+  const start = await a.get(`${url}/v1/auth/login`);
+  const nsRes = await fetch(start.headers.get('location'), { redirect: 'manual' });
+  const callback = nsRes.headers.get('location');
+  assert.equal((await fetch(callback, { redirect: 'manual' })).status, 400, '로그인 쿠키 없는 콜백 거부');
+  assert.equal((await a.get(callback)).headers.get('location'), '/#login=ok');
+  assert.equal((await a.get(callback)).status, 400, 'state 재사용 거부');
+  // Denied consent and a wrong service key.
+  ns.deny = true;
+  const d = browser(url); d.ns = ns.url;
+  assert.equal(await d.follow(`${url}/v1/auth/login`), '/#login=denied');
+  ns.deny = false;
+  const bad = await startLinkedRelay(ns, { serviceKey: 'nsk_wrong_key_0123456789abcdef' });
+  const w = browser(bad.url); w.ns = ns.url;
+  assert.equal(await w.follow(`${bad.url}/v1/auth/login`), '/#login=failed');
+  assert.equal((await fetch(`${bad.url}/v1/auth/config`)).status, 200);
+  assert.equal((await fetch(`${(await startRelay()).url}/v1/auth/config`)).status, 404, '계정 연결이 없는 Relay');
+
+  const base = { CVP_NS_ACCOUNT_SERVICE_NAME: 'cvp-remote', CVP_NS_ACCOUNT_SERVICE_KEY: SERVICE_KEY, CVP_NS_ACCOUNT_BASE_URL: 'https://account.example', CVP_RELAY_PUBLIC_URL: 'https://relay.example', CVP_RELAY_SESSION_SECRET: 'x'.repeat(32) };
+  const never = async () => { throw new Error('unused'); };
+  assert.ok((await createRelayAuth(base, undefined, never)).endpoints);
+  await assert.rejects(createRelayAuth({ ...base, CVP_NS_ACCOUNT_SERVICE_KEY: '' }, undefined, never), /서비스 키/);
+  await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_SESSION_SECRET: 'short' }, undefined, never), /32바이트/);
+  await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_PUBLIC_URL: 'http://relay.example' }, undefined, never), /https/);
+  await assert.rejects(createRelayAuth({ ...base, CVP_NS_ACCOUNT_ADAPTER: '/x.mjs' }, undefined, never), /함께 설정할 수 없습니다/);
+  await assert.rejects(createRelayAuth({ ...base, CVP_RELAY_ENV: 'development' }, undefined, never), /운영 모드/);
+});
+
+test('NS Account 계정 연결: 호스트 CLI 로그인(PKCE) → 토큰 자동 갱신 → 같은 계정 기기 페어링, 로그아웃 후 재로그인 요구', async () => {
+  const ns = await fakeNsAccount();
+  const { url, sessions } = await startLinkedRelay(ns);
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cvp-remote-state-'));
+  const b = browser(url); b.ns = ns.url;
+  let loopback;
+  const login = loginWithRelay(url, stateDir, () => undefined, { input: new (await import('node:stream')).PassThrough(), onUrl: (u) => { b.follow(u).then(l => { loopback = l; return fetch(l); }); } });
+  const { accountId } = await login;
+  assert.equal(accountId, ns.user);
+  assert.match(loopback, /^http:\/\/127\.0\.0\.1:\d+\/callback\?code=/);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(accountSessionFile(stateDir)).mode & 0o777, 0o600);
+  // The handoff code is single-use and bound to the PKCE verifier; browsers may not redeem it.
+  const handoff = new URL(loopback).searchParams.get('code');
+  assert.equal((await fetch(`${url}/v1/auth/token`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: handoff, code_verifier: 'x'.repeat(43) }) })).status, 400);
+  assert.equal((await fetch(`${url}/v1/auth/token`, { method: 'POST', headers: { 'content-type': 'application/json', origin: url }, body: JSON.stringify({ code: handoff, code_verifier: 'x'.repeat(43) }) })).status, 403);
+
+  const saved = JSON.parse(fs.readFileSync(accountSessionFile(stateDir), 'utf8')).refreshToken;
+  const tokens = RelaySessionTokenSource.load(stateDir, url);
+  assert.ok(tokens);
+  assert.equal(RelaySessionTokenSource.load(stateDir, 'https://other-relay.example'), undefined);
+  const access = await tokens.getToken();
+  assert.equal((await sessions.verify(access)).accountId, ns.user);
+  assert.notEqual(JSON.parse(fs.readFileSync(accountSessionFile(stateDir), 'utf8')).refreshToken, saved, '회전된 갱신 토큰 저장');
+  assert.equal(await tokens.getToken(), access, '만료 전에는 캐시');
+
+  // The host signs in with it; a device of the same account (web sign-in) pairs, another account cannot.
+  const { host } = await startHost(url, { tokens, stateDir });
+  assert.equal((await sessions.verify(access)).accountId, ns.user);
+  const offer = await host.pair();
+  assert.equal(await b.follow(`${url}/v1/auth/login`), '/#login=ok');
+  const deviceToken = (await (await b.post('/v1/auth/refresh')).json()).accessToken;
+  const identity = await generateIdentity(false);
+  const creds = await pairDevice({ link: parsePairingLink(offer.url), identity, name: 'ns-device', socket, token: deviceToken });
+  assert.equal(creds.token, deviceToken);
+  ns.user = 'cuser000000000000000002';
+  const other = browser(url); other.ns = ns.url;
+  assert.equal(await other.follow(`${url}/v1/auth/login`), '/#login=ok');
+  const otherToken = (await (await other.post('/v1/auth/refresh')).json()).accessToken;
+  const offer2 = await host.pair();
+  await assert.rejects(pairDevice({ link: parsePairingLink(offer2.url), identity: await generateIdentity(false), name: 'x', socket, token: otherToken }));
+
+  // Logout signs the host's sign-in out; the next refresh asks for a new login.
+  assert.equal(await logoutFromRelay(stateDir), true);
+  assert.ok(!fs.existsSync(accountSessionFile(stateDir)));
+  tokens.invalidate();
+  await assert.rejects(tokens.getToken(), (e) => e instanceof AccountReauthRequired);
 });

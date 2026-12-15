@@ -27,9 +27,40 @@ npm run build
 
 ## 2. Relay
 
-### 운영 (NS Account)
+### 운영 (NS Account 계정 연결, 권장)
 
-NS Account의 실제 토큰 검증 규격은 이 저장소에서 확인할 수 없어서, 검증은 **어댑터 모듈**로 분리했어요. 운영자는 아래 함수를 내보내는 모듈을 작성해야 해요.
+NS Account(`NOAHSOFTKR/oauth2`)는 외부 서비스에 토큰을 발급하지 않고, **Service Account Linking Protocol**(authorize → 동의 → 1회용 code → 서비스 키로 서버 간 교환 → `userId`)만 제공해요(`docs/account-linking-api-contract.md`). 그래서 Relay를 NS Account **서비스**로 등록하고, 사용자 확인은 NS Account가, 토큰 발급·갱신은 Relay가 맡아요.
+
+1. NS Account 관리자가 서비스를 등록해요(최초 1회, oauth2 저장소에서):
+
+   ```bash
+   npm run service:create -- cvp-remote "NOAHSOFT Code Remote Control"   # 서비스 키 원문은 이때 한 번만 출력돼요
+   npm run service:redirect-uri:add -- cvp-remote "https://relay.example.com/v1/auth/callback"
+   ```
+
+2. Relay 환경 변수(서비스 키와 세션 서명 키는 비밀값이에요. 파일 권한 0600 또는 비밀 관리 도구로 넣으세요):
+
+   ```bash
+   CVP_NS_ACCOUNT_SERVICE_NAME=cvp-remote
+   CVP_NS_ACCOUNT_SERVICE_KEY=nsk_...                    # X-Service-Key. Relay에만 둬요
+   CVP_NS_ACCOUNT_BASE_URL=https://account.noahsoft.kr
+   CVP_RELAY_PUBLIC_URL=https://relay.example.com        # 등록한 redirect_uri는 정확히 {이 값}/v1/auth/callback
+   CVP_RELAY_SESSION_SECRET=<32바이트 이상 임의 값>       # Relay 토큰 서명용. 바꾸면 발급된 access 토큰이 모두 무효
+   cvp relay serve --host 127.0.0.1 --port 8787 --data /var/lib/cvp-relay
+   ```
+
+동작:
+- **Web(기기)**: 페어링 화면에서 "페어링"을 누르면 NS Account 로그인·동의 화면을 거쳐 돌아와요. Relay는 갱신 토큰을 `cvp_refresh` 쿠키(httpOnly, SameSite=Strict, `Path=/v1/auth`, https에서는 Secure)에 넣고, 페이지는 수명이 짧은 access 토큰만 받아요. 토큰이 만료되면 재연결할 때 자동으로 갱신해요. NS Account 로그인은 그 페이지를 제공한 Relay에서만 동작해요(쿠키가 그 출처에 있어서). Web을 다른 출처에서 제공하면 토큰을 직접 입력해야 해요.
+- **호스트**: `cvp remote login`(아래 3장)으로 한 번 로그인하면, 호스트가 갱신 토큰으로 access 토큰을 자동으로 받아요.
+- 토큰 수명: access 15분, 갱신 토큰 30일(쓸 때마다 회전), 로그인 한 번의 최대 수명 90일. 회전된 갱신 토큰을 다시 쓰면 그 로그인 전체를 로그아웃시켜요(탈취 대응). 브라우저 탭 여러 개가 동시에 갱신하는 경우만 30초 동안 허용해요.
+- 계정 ID는 NS Account `userId`예요. 같은 `userId`의 호스트·기기끼리만 연결돼요.
+- Relay 데이터 디렉터리의 `auth-sessions.json`에는 갱신 토큰의 SHA-256 해시만 저장해요. 서비스 키는 저장하지도, 클라이언트로 보내지도 않아요.
+- `CVP_NS_ACCOUNT_ADAPTER`(아래 어댑터 방식)나 `CVP_RELAY_ENV=development`와 함께 설정하면 시작하지 않아요.
+- 확인하지 못한 점: 사용자가 이미 연결에 동의한 뒤 다시 로그인할 때 NS Account가 동의 화면을 다시 보여 주는지는 oauth2 코드로 확인하지 못했어요. 동의 화면이 매번 뜰 수 있어요.
+
+### 운영 (NS Account 어댑터)
+
+토큰을 Relay 밖에서 발급·검증하는 배포라면 어댑터 모듈을 쓸 수 있어요. NS Account의 실제 토큰 검증 규격은 이 저장소에서 확인할 수 없어서, 검증은 **어댑터 모듈**로 분리했어요. 운영자는 아래 함수를 내보내는 모듈을 작성해야 해요.
 
 ```js
 // /etc/cvp/ns-account-adapter.mjs
@@ -94,9 +125,11 @@ export CVP_REMOTE_RELAY_URL=https://relay.example.com
 
 또는 `cvp config set remoteRelayUrl https://relay.example.com`. 원격 Relay는 `https`/`wss`만 허용돼요(`http`는 localhost만).
 
-계정 토큰(운영은 둘 중 하나만 설정해요. 둘 다 있으면 시작하지 않아요):
-- 운영, 갱신 지원(권장): `CVP_NS_ACCOUNT_TOKEN_PROVIDER`에 토큰 공급 모듈의 절대 경로.
-- 운영, 고정 토큰: `CVP_REMOTE_ACCOUNT_TOKEN`에 NS Account 토큰. 만료되면 호스트를 재시작해야 해요.
+계정 토큰:
+- 운영, NS Account 계정 연결 Relay(권장): `cvp remote login [--relay <url>]`을 한 번 실행해요. 안내된 주소를 브라우저에서 열어 로그인하면 끝나요. 호스트가 SSH 너머에 있어서 브라우저가 `127.0.0.1` 콜백을 열지 못하면, 마지막 페이지의 주소창 주소를 터미널에 붙여 넣어요. 로그인 정보는 `~/.cvp/remote/account-session.json`(0600, Relay 갱신 토큰)에 저장되고, 갱신할 때마다 회전돼요. 같은 파일을 쓰는 호스트 프로세스끼리는 잠금 파일로 순서를 지켜요. `cvp remote logout`으로 해제해요. 로그인이 만료되면 호스트는 Relay 연결을 멈추고, 상태에 `cvp remote login`이 필요하다고 표시해요.
+- 아래 환경 변수 중 하나라도 있으면 그 값이 `cvp remote login`보다 우선해요.
+- 운영, 토큰 공급 모듈: `CVP_NS_ACCOUNT_TOKEN_PROVIDER`에 모듈의 절대 경로(어댑터 방식 Relay용).
+- 운영, 고정 토큰: `CVP_REMOTE_ACCOUNT_TOKEN`에 NS Account 토큰. 만료되면 호스트를 재시작해야 해요. 공급 모듈과 고정 토큰은 함께 설정할 수 없어요.
 - 개발: `CVP_RELAY_ENV=development`, `CVP_RELAY_DEV_SECRET`(Relay와 같은 값), `CVP_REMOTE_DEV_ACCOUNT=<accountId>`.
 
 모델 공급자 인증은 기존 방식 그대로이고, 호스트 밖으로 나가지 않아요.
@@ -173,8 +206,9 @@ KillSignal=SIGTERM
 
 1. 호스트가 출력한 링크를 휴대폰·브라우저에서 열어요(QR로 옮겨도 돼요).
 2. 화면의 **호스트 지문**이 호스트 터미널의 지문과 같은지 확인해요.
-3. 운영에서는 NS Account 토큰을 입력해요(로그인 연동은 NS Account 규격 확정 후 연결 필요).
-   - 기기 쪽 갱신 지점은 `RemoteClient`의 `refreshToken(current)` / `onTokenRefreshed(token)` 옵션이에요. 처음 연결(`connect()`)이나 자동 재연결에서 Relay가 저장된 토큰을 거부하면 연결이 성공할 때까지 한 번만 호출하고, 새 토큰을 돌려주면 그 토큰으로 다시 연결해요. `undefined`를 돌려주거나 새 토큰도 거부되면 `failed` 상태(다시 로그인 필요)가 돼요. Web 앱은 NS Account 로그인 규격이 확정되지 않아 아직 이 옵션을 연결하지 않았고, 토큰이 만료되면 다시 페어링해야 해요.
+3. 운영(NS Account 계정 연결)에서는 "페어링"을 누르면 NS Account 로그인으로 이동했다가 돌아와요. 돌아온 뒤 지문을 다시 확인하고 "페어링"을 한 번 더 누르세요. 페어링 링크는 그 탭의 sessionStorage에만 잠시 보관했다가 바로 지워요. 어댑터 방식 Relay에서는 NS Account 토큰을 입력해요.
+   - 접속할 때 Relay가 저장된 access 토큰을 거부하면, Web은 `POST /v1/auth/refresh`로 새 토큰을 받아 다시 연결해요(`RemoteClient`의 `refreshToken` / `onTokenRefreshed`). 갱신 토큰까지 만료되면 상단의 "NS Account 로그인" 버튼으로 다시 로그인해요. 기기 등록은 그대로 유지돼요.
+   - "연결" 패널의 "NS Account 로그아웃"은 이 브라우저의 로그인을 Relay에서 해제해요.
 4. 홈 화면에 추가하면 PWA로 실행돼요. 기기 키는 브라우저 IndexedDB에 추출 불가 키로 저장돼요.
 
 ## 5. Web 제공 위치
@@ -184,7 +218,8 @@ KillSignal=SIGTERM
 ## 6. 운영 점검 목록
 
 - [ ] Relay는 TLS 뒤, 루프백 바인딩
-- [ ] `CVP_RELAY_ENV` 미설정(운영) 및 NS Account 어댑터 검증 완료
+- [ ] `CVP_RELAY_ENV` 미설정(운영) 및 NS Account 계정 연결(서비스 등록·redirect_uri·서비스 키) 또는 어댑터 검증 완료
+- [ ] `CVP_NS_ACCOUNT_SERVICE_KEY`, `CVP_RELAY_SESSION_SECRET`은 Relay 환경에만, 권한 제한해 보관
 - [ ] Relay 환경에 공급자 자격 증명 없음
 - [ ] 호스트 `~/.cvp/remote/` 권한 0700/0600 유지(호스트 신원 키 포함)
 - [ ] 감사 로그 주기적 `cvp remote audit verify`

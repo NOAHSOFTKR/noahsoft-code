@@ -24,7 +24,7 @@
 
 1. WebSocket `wss://<relay>/v1/connect` (브라우저는 같은 Origin 또는 `CVP_RELAY_ALLOWED_ORIGINS`에 있는 Origin만 허용)
 2. 10초 안에 `{"t":"auth","v":1,"role":"host|device|pairing","token":"<계정 토큰>","hostId":"<uuid>","deviceId":"<uuid>?"}`
-   - 토큰은 Relay의 `AccountVerifier`가 검증해요(운영: NS Account 어댑터, 개발: 개발용 HMAC 토큰).
+   - 토큰은 Relay의 `AccountVerifier`가 검증해요. 운영에서는 NS Account 계정 연결로 Relay가 발급한 access 토큰(`cvpr.`, 15분)이나 NS Account 어댑터를, 개발에서는 개발용 HMAC 토큰을 써요.
    - `host`: 처음 접속한 계정에 `hostId`가 묶여요. 다른 계정은 같은 `hostId`로 등록할 수 없어요.
    - `device`: 같은 계정·같은 호스트에 등록되고 폐기되지 않은 `deviceId`여야 해요. Relay가 `challenge`(nonce)를 보내면 기기 신원 키로 `transcript('cvp-relay/challenge', nonce, deviceId, hostId)`에 서명해 `challenge_response`로 답해요.
    - `pairing`: 등록 전 기기. 120초, 프레임 8개로 제한돼요.
@@ -32,6 +32,19 @@
 4. 호스트 전용: `register_device`(페어링 성공 후 기기 공개키 등록), `revoke_device`, `disconnect`.
 
 Relay는 연결 수(계정별·전체, 인증 전 연결 포함), 초당 메시지 수(토큰 버킷), 계정당 호스트 수(기본 50), 호스트당 등록 기기 수(기본 200)를 제한하고 하트비트로 끊긴 연결을 정리해요. 계정 토큰은 연결할 때 검증해요(이미 열린 연결은 토큰 만료로 끊지 않음). 거부되면 `{"t":"error","code":"unauthorized"}` 후 연결을 닫고, 클라이언트는 갱신 지점(호스트: 토큰 공급 모듈, 기기: `refreshToken`)이 있으면 새 토큰으로 다시 연결해요. 주소별 인증 전 연결 수 제한은 기본으로 꺼져 있고, 클라이언트가 Relay에 직접 연결하는 배포에서만 `CVP_RELAY_MAX_PENDING_PER_ADDRESS`로 켜요(리버스 프록시 뒤에서는 모든 클라이언트가 같은 주소로 보이기 때문). 공급자 자격 증명(Anthropic API Key, GCP WIF 관련 환경 변수 등)은 Relay 프로세스 시작 시 환경에서 제거돼요(`scrubProviderSecrets`).
+
+### NS Account 로그인 엔드포인트 (계정 연결 Relay)
+
+| 경로 | 설명 |
+|---|---|
+| `GET /v1/auth/config` | `{"login":true}`. 계정 연결이 없는 Relay는 404 |
+| `GET /v1/auth/login` | 1회용 `cvp_login` 쿠키(httpOnly, Lax, 10분)를 심고 NS Account `GET /account-links/authorize?service&redirect_uri&state`로 302. CLI는 `?client=cli&redirect_uri=http://127.0.0.1:<port>/callback&code_challenge=<S256>&state=<cli state>`를 붙여요 |
+| `GET /v1/auth/callback` | `state`와 `cvp_login` 쿠키가 모두 맞아야 해요(1회용). NS Account `POST /internal/account-links/exchange`(`X-Service-Key`)로 `userId`를 받아요. 브라우저: `cvp_refresh` 쿠키를 심고 `/#login=ok`로 302. CLI: 60초짜리 1회용 code를 붙여 loopback 주소로 302. 거부·실패는 `/#login=denied` / `/#login=failed` 또는 `?error=` |
+| `POST /v1/auth/token` | CLI 전용(Origin 헤더가 있으면 403). `{"code","code_verifier"}` → `{accessToken, expiresAt, accountId, refreshToken, refreshExpiresAt}` |
+| `POST /v1/auth/refresh` | 브라우저: 같은 출처의 Origin과 `cvp_refresh` 쿠키 → `{accessToken, expiresAt, accountId}` + 회전된 쿠키. CLI: Origin 없이 `{"refreshToken"}` → 새 refreshToken 포함. 실패는 401 |
+| `POST /v1/auth/logout` | 그 로그인(갱신 토큰 계열)을 해제해요. 204 |
+
+모든 응답은 `cache-control: no-store`예요. 요청 본문은 JSON, 4KB 이하만 받아요. 로그아웃하거나 재사용이 탐지된 로그인의 access 토큰은 다음 연결부터 거부돼요.
 
 종료 코드: `4001` 인증 실패, `4002` 페어링 시간 초과, `4003` 호스트 연결 교체, `4004` 호스트가 연결 종료, `4005` 기기 폐기, `4006` 페어링 프레임 한도, `4008` 속도 제한.
 
