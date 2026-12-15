@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { query, type Options, type Query, type SDKMessage, type SDKUserMessage, type SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
+import { query, type CanUseTool, type Options, type Query, type SDKMessage, type SDKUserMessage, type SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import chalk from 'chalk';
 import { RuntimeStatus } from './runtime-status.js';
 import { BackgroundTasks } from './background-tasks.js';
@@ -50,7 +50,8 @@ export interface AgentSessionOptions {
   /** 서브에이전트 턴 한도(0=없음)와 무응답 한도(초, 0=끔). 생략하면 기본값. */
   subagentMaxTurns?: number;
   subagentIdleSeconds?: number;
-  apiKey: string;
+  apiKey?: string;
+  federation?: Record<string, string>;
   model: string;
   effort?: Options['effort'];
   subagentTools?: boolean;
@@ -69,7 +70,18 @@ export interface AgentSessionOptions {
   reviewOnly?: boolean;
   onBackgroundUpdate?: () => void;
   onModeChange?: (mode: CvpPermissionMode) => void;
+  /** 구조화된 진행 이벤트(원격 제어용). 터미널 출력(out)과 별도로 같은 내용을 전달한다. */
+  onEvent?: (event: AgentStreamEvent) => void;
 }
+
+/** 원격 클라이언트가 화면을 그리는 데 쓰는 구조화 이벤트. 문자열은 비밀값을 가린 뒤 전달된다. */
+export type AgentStreamEvent =
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; id: string; name: string; summary: string }
+  | { type: 'tool_result'; id: string; isError: boolean; preview: string }
+  | { type: 'notice'; text: string }
+  | { type: 'api_error'; category: string; message: string }
+  | { type: 'permission'; tool: string; decision: 'ALLOW' | 'DENY'; reason?: string };
 
 export interface CommandEvidence {
   command: string;
@@ -164,12 +176,26 @@ export class AgentSession {
   constructor(private o: AgentSessionOptions) {
     const emit = o.out ?? ((s: string) => process.stdout.write(s));
     // 모델이 키를 그대로 되풀이해도 화면과 기록에는 가린 값만 남긴다(한 번에 출력되는 범위 안에서).
-    this.out = (s) => { emit(s.includes(o.apiKey) ? redactSecrets(s, o.apiKey) : s); };
+    this.out = (s) => emit(o.federation || (o.apiKey && s.includes(o.apiKey)) ? redactSecrets(s, o.apiKey) : s);
     this.spinner = new Spinner(o.out ? { isTTY: false } as NodeJS.WriteStream : process.stdout);
     this.md = new MarkdownStream(this.out, o.raw);
     this.activeModel = o.model;
     this.sessionId = o.resume;
     if(o.resume)this.todos.bind(o.resume);
+  }
+
+  private emit(event: AgentStreamEvent): void {
+    if (!this.o.onEvent) return;
+    const clean = (text: string) => redactSecrets(text, this.o.apiKey);
+    try {
+      switch (event.type) {
+        case 'text': case 'notice': this.o.onEvent({ ...event, text: clean(event.text) }); return;
+        case 'tool_use': this.o.onEvent({ ...event, summary: clean(event.summary) }); return;
+        case 'tool_result': this.o.onEvent({ ...event, preview: clean(event.preview) }); return;
+        case 'api_error': this.o.onEvent({ ...event, message: clean(event.message) }); return;
+        case 'permission': this.o.onEvent({ ...event, reason: event.reason && clean(event.reason) }); return;
+      }
+    } catch { /* 관찰자 오류가 세션을 멈추지 않게 한다. */ }
   }
 
   private readonly commands = new Map<string, CommandEvidence>();
@@ -181,7 +207,7 @@ export class AgentSession {
     if (o.reviewOnly) {
       return {
         model: o.model, effort: o.effort, cwd: o.cwd,
-        env: { ...buildAgentEnv(o.apiKey), ENABLE_TOOL_SEARCH: 'false' },
+        env: { ...buildAgentEnv(o.apiKey, o.federation), ENABLE_TOOL_SEARCH: 'false' },
         tools: [], strictMcpConfig: true, mcpServers: {}, settingSources: [], persistSession: false,
         canUseTool: async () => ({ behavior: 'deny', message: 'Patch review has no tools.' }),
         systemPrompt: 'Review only the supplied patch. Respond in the language used by the user interface.',
@@ -189,7 +215,7 @@ export class AgentSession {
         includePartialMessages: true,
       };
     }
-    this.agentTools ??= new AgentTools({ apiKey: o.apiKey, cwd: o.cwd, guard: o.guard, model: () => this.activeModel, effort: o.effort, tracker: o.tracker,
+    this.agentTools ??= new AgentTools({ apiKey: o.apiKey, federation: o.federation, cwd: o.cwd, guard: o.guard, model: () => this.activeModel, effort: o.effort, tracker: o.tracker,
       permState: o.permState, queue: this.permissionQueue, ask: o.ask, sandbox: o.sandbox,
       beforePrompt: () => { this.spinner.stop(); this.md.flush(); }, write: this.out,
       agentsEnabled: !!o.subagentTools, maxTurns: o.subagentMaxTurns, idleMs: o.subagentIdleSeconds === undefined ? undefined : o.subagentIdleSeconds * 1000, tasks: this.backgroundTasks, todos: this.todos,
@@ -199,7 +225,7 @@ export class AgentSession {
       model: o.model,
       effort: o.effort,
       cwd: o.cwd,
-      env: { ...buildAgentEnv(o.apiKey), ENABLE_TOOL_SEARCH: 'false' },
+      env: { ...buildAgentEnv(o.apiKey, o.federation), ENABLE_TOOL_SEARCH: 'false' },
       resume: o.resume,
       continue: o.continueLast && !o.resume ? true : undefined,
       tools: o.subagentTools ? enabledTools().filter((name) => name !== 'Agent') : enabledTools(),
@@ -215,7 +241,7 @@ export class AgentSession {
       // 파일 시스템 설정(~/.claude/settings.json, 프로젝트 .claude/)을 읽지 않음: 권한 규칙·훅·apiKeyHelper 격리
       settingSources: [],
       permissionMode: 'default',
-      canUseTool: makeCanUseTool({
+      canUseTool: this.observeDecisions(makeCanUseTool({
         guard: o.guard,
         state: o.permState,
         queue: this.permissionQueue,
@@ -226,7 +252,7 @@ export class AgentSession {
         },
         write: this.out,
         onModeChange: o.onModeChange,
-      }),
+      })),
       hooks: { PreToolUse: [{ hooks: [pathGuardHook(o.guard, o.permState)], onFailure: 'block' }] },
       additionalDirectories: o.guard.roots.slice(1),
       includePartialMessages: true,
@@ -241,6 +267,16 @@ export class AgentSession {
       },
       sandbox: o.sandbox ? { enabled: true, failIfUnavailable: false } : undefined,
       stderr: process.env.CVP_DEBUG ? (d) => process.stderr.write(chalk.dim(d)) : undefined,
+    };
+  }
+
+  /** 기존 정책의 최종 판단(허용/거부)을 바꾸지 않고 관찰만 한다. */
+  private observeDecisions(canUseTool: CanUseTool): CanUseTool {
+    if (!this.o.onEvent) return canUseTool;
+    return async (toolName, input, opts) => {
+      const result = await canUseTool(toolName, input, opts);
+      if (result) this.emit({ type: 'permission', tool: toolName, decision: result.behavior === 'allow' ? 'ALLOW' : 'DENY', reason: result.behavior === 'deny' ? result.message : undefined });
+      return result;
     };
   }
 
@@ -407,6 +443,7 @@ export class AgentSession {
                 if (input.run_in_background === true) this.backgroundCommands.add(block.id);
               }
             }
+            this.emit({ type: 'tool_use', id: block.id, name: block.name, summary: toolSummary(block.name, block.input as Record<string, unknown>) });
             this.spinner.stop();
             this.md.flush();
             this.out(`${ui.tool('●')} ${chalk.bold(block.name)}${chalk.dim(`(${toolSummary(block.name, block.input as Record<string, unknown>)})`)}\n`);
@@ -417,6 +454,7 @@ export class AgentSession {
           const e = classifyAgentError(msg.error, text);
           this.spinner.stop();
           this.lastApiError = e.category;
+          this.emit({ type: 'api_error', category: e.category, message: e.message });
           this.out(ui.err(`\n✖ API 오류 [${e.category}]: ${e.message}\n`) + ui.dim(`  → ${e.hint}\n`));
         }
         return;
@@ -441,6 +479,7 @@ export class AgentSession {
             }
             command.output = redactSecrets(text, this.o.apiKey).slice(0, 8000);
           }
+          this.emit({ type: 'tool_result', id: String(block.tool_use_id), isError: block.is_error === true, preview: text.slice(0, 2000) });
           const first = text.split('\n')[0] ?? '';
           const lines = text ? text.split('\n').length : 0;
           const label = block.is_error ? ui.err(`  ⎿ 실패: ${first.slice(0, 160)}`) : ui.dim(`  ⎿ 완료${lines ? ` (${lines}줄)` : ''}`);
@@ -479,9 +518,8 @@ export class AgentSession {
       this.tools = msg.tools ?? [];
       this.o.tracker.bindSession(msg.session_id);
       if (!this.o.reviewOnly) this.todos.bind(msg.session_id);
-      if (msg.apiKeySource !== 'ANTHROPIC_API_KEY') {
-        // Console API 키 이외의 인증(구독 OAuth 등)이 쓰이는 것을 막는다
-        this.dead = `인증 출처가 ANTHROPIC_API_KEY 가 아닙니다(apiKeySource=${msg.apiKeySource}). 안전을 위해 중단합니다.`;
+      if (msg.apiKeySource !== (this.o.federation ? 'none' : 'ANTHROPIC_API_KEY')) {
+        this.dead = `설정된 인증 방식과 SDK 인증 출처가 일치하지 않습니다(apiKeySource=${msg.apiKeySource}).`;
         this.out(ui.err(`\n✖ ${this.dead}\n`));
         void this.q?.interrupt().catch(() => undefined);
         this.input.close();
@@ -530,6 +568,7 @@ export class AgentSession {
         if (ev.delta?.type === 'text_delta') {
           this.spinner.stop();
           this.lastText += ev.delta.text;
+          this.emit({ type: 'text', text: ev.delta.text });
           if (!this.o.quiet) this.md.push(ev.delta.text);
         }
         return;
@@ -553,7 +592,7 @@ export class AgentSession {
   private lastApiError: string | undefined;
   private interrupted = false;
 
-  private notice(text:string):void {this.spinner.stop();this.md.flush();this.out(ui.dim(`\n${text}\n`));this.o.onBackgroundUpdate?.();}
+  private notice(text:string):void {this.emit({ type: 'notice', text });this.spinner.stop();this.md.flush();this.out(ui.dim(`\n${text}\n`));this.o.onBackgroundUpdate?.();}
   listTasks(){return [...(this.agentTools?.list().map(task=>({...task,task_id:task.agent_id,type:'agent'}))??[]),...this.backgroundTasks.list()];}
   async taskStatus(id:string){return this.agentTools?.has(id)?this.agentTools.wait(id,0):this.backgroundTasks.read(id);}
   async stopTask(id:string){return this.agentTools?.has(id)?this.agentTools.stopOne(id):this.backgroundTasks.stop(id);}

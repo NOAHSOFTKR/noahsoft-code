@@ -6,7 +6,7 @@ import { PathGuard, PermissionQueue, newPermissionState } from '../dist/permissi
 import { startMock } from './mock-server.mjs';
 import { tempWorkspace, TEST_KEY } from './helpers.mjs';
 
-test('개별 에이전트 제한: 동시 실행·실행 중 메시지·대기·종료·예산', async () => {
+test('개별 에이전트: 개수 제한 없이 실행·대기·종료하며 예산을 추적한다', async (t) => {
   const mock = await startMock();
   const ws = tempWorkspace();
   const oldBase = process.env.ANTHROPIC_BASE_URL;
@@ -21,7 +21,17 @@ test('개별 에이전트 제한: 동시 실행·실행 중 메시지·대기·�
     const first = manager.spawn('explorer','SLOW');
     manager.spawn('reviewer','SLOW');
     manager.spawn('explorer','SLOW');
-    assert.throws(()=>manager.spawn('explorer','overflow'), /최대 3개/);
+    const fourth = manager.spawn('explorer','SLOW');
+    assert.equal((await manager.wait(fourth.agent_id,0)).status,'running');
+    // Record more than sixteen workers without launching unnecessary SDK processes.
+    const stub = t.mock.method(manager,'run',async () => {});
+    try {
+      const ids = Array.from({length:13}, () => manager.spawn('explorer','test').agent_id);
+      assert.equal(new Set(ids).size,13);
+      assert.equal(stub.mock.callCount(),13);
+    } finally {
+      stub.mock.restore();
+    }
     assert.throws(()=>manager.send(first.agent_id,'follow-up'), /실행 중/);
     assert.equal((await manager.wait(first.agent_id,0)).status,'running');
     await assert.rejects(manager.wait('unknown',0), /알 수 없는/);

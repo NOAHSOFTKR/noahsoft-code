@@ -111,11 +111,13 @@ cvp config set budget 2.5            # 세션 예산 저장
 
 대화형 터미널은 기본으로 전체 폭에 대화와 입력창을 표시하고, 모델·권한·남은 예산은 한 줄에 요약합니다. `/status`로 기존 상세 상태 패널을 열거나 닫을 수 있습니다. 상태는 로컬 세션 정보로 갱신하며 화면 갱신만을 위한 모델 API 호출은 하지 않습니다. 폭이 좁은 터미널에서는 패널을 아래에 배치합니다. Tab으로 상태 패널 이동을 선택하고 PgUp/PgDn으로 가려진 항목을 볼 수 있습니다.
 
-Git 작업 폴더에서는 턴 전후 파일 내용을 비교해 달라진 파일 수와 이름을 응답 뒤에 표시합니다. 요약에 나온 **`/diff turn <번호>`**를 실행하면 해당 턴의 파일별 패치를 볼 수 있습니다. `/diff turn`은 가장 최근 턴을 열며, 한 번 실행하는 동안 최근 최대 5개의 비교 결과를 보관합니다. 턴 전에 이미 있던 변경은 턴 전후 차이에 포함되지 않으며, 턴 안에서 커밋한 파일도 내용 차이가 남아 있으면 표시됩니다. 같은 시간에 외부에서 바꾼 파일은 포함될 수 있습니다. Git이 무시하는 미추적 파일은 제외되며, 비교에는 파일 500개와 총 32 MiB 제한이 있습니다. 바이너리 또는 큰 패치는 표시를 생략할 수 있습니다.
+Git 작업 폴더에서는 턴 전후 파일 내용을 비교해 달라진 파일 수와 이름을 응답 뒤에 표시합니다. 요약에 나온 **`/diff turn <번호>`**를 실행하면 해당 턴의 파일별 패치를 볼 수 있습니다. `/diff turn`은 가장 최근 턴을 열며, 최근 5개 턴의 패치와 명령 결과를 세션별로 로컬에 저장합니다. `cvp --resume <ID>`, `cvp --continue`, 또는 `/resume <ID>`로 재개하면 이어진 턴 번호로 기록을 다시 열 수 있습니다. 이 기능이 추가되기 전의 기록은 복원할 수 없습니다. 턴 전에 이미 있던 변경은 턴 전후 차이에 포함되지 않으며, 턴 안에서 커밋한 파일도 내용 차이가 남아 있으면 표시됩니다. 같은 시간에 외부에서 바꾼 파일은 포함될 수 있습니다. Git이 무시하는 미추적 파일은 제외되며, 비교에는 파일 500개와 총 32 MiB 제한이 있습니다. 바이너리 또는 큰 패치는 표시를 생략할 수 있습니다.
 
-`/diff`는 현재 작업 폴더 전체의 staged·unstaged 패치와 untracked 파일 목록을 보여줍니다. 턴 종료 요약에는 CVP가 SDK에서 관측한 Bash·PowerShell 명령의 결과도 표시합니다. **`/checks turn <번호>`**에서 명령, 성공·실패·미확인 상태, 출력과 SDK가 제공한 종료 코드를 볼 수 있습니다. `/checks`는 가장 최근 턴을 엽니다. 도구 결과가 없거나 백그라운드 실행으로 넘어가면 미확인으로 표시합니다. 명령이 성공했다는 표시만으로 테스트가 통과했다고 판단하지 않습니다. 기록은 최상위 턴당 명령 50개, 명령당 출력 8,000자로 제한되며 최근 5개 턴을 실행 중에 보관합니다.
+`/diff`는 현재 작업 폴더 전체의 staged·unstaged 패치와 untracked 파일 목록을 보여줍니다. 턴 종료 요약에는 CVP가 SDK에서 관측한 Bash·PowerShell 명령의 결과도 표시합니다. **`/checks turn <번호>`**에서 명령, 성공·실패·미확인 상태, 출력과 SDK가 제공한 종료 코드를 볼 수 있습니다. `/checks`는 가장 최근 턴을 열고 실패를 먼저 표시합니다. 턴 요약에는 첫 실패 명령과 **`/checks failed turn <번호>`** 안내가 나옵니다. 이 명령은 해당 턴의 실패 결과만 보여줍니다. 도구 결과가 없거나 백그라운드 실행으로 넘어가면 미확인으로 표시합니다. 명령이 성공했다는 표시만으로 테스트가 통과했다고 판단하지 않습니다. 기록은 최상위 턴당 명령 50개, 명령당 출력 8,000자로 제한되며 최근 5개 턴을 실행 중에 보관합니다.
 
-**`/review turn <번호>`**는 해당 턴의 패치를 별도 검토 세션에 보내 문제점과 검증 누락을 확인합니다. `/review`는 가장 최근 턴을 대상으로 합니다. 검토 세션에는 도구가 없으며 모델 호출 비용은 현재 세션 예산에 반영됩니다. 패치가 없는 턴에서는 검토를 시작할 수 없습니다.
+**`/review turn <번호>`**는 해당 턴의 패치와 실패 명령 최대 5개의 출력 발췌를 별도 검토 세션에 보내 문제점과 검증 누락을 확인합니다. `/review`는 가장 최근 턴을 대상으로 합니다. 검토 세션에는 도구가 없으며 모델 호출 비용은 현재 세션 예산에 반영됩니다. 패치와 실패 기록이 모두 없으면 검토를 시작할 수 없습니다.
+
+턴 기록은 `CVP_HOME/turn-history`에 저장됩니다. CVP가 인식하는 API 키 형식은 가리지만, 패치나 명령 출력에 포함된 다른 민감한 값은 로컬 기록과 검토 요청에 남을 수 있습니다.
 
 작업 중 Steer를 사용할 수 있으면 대기 목록에 `Alt+Q 선택 → Alt+S 현재 작업에 전달` 안내가 표시됩니다.
 
@@ -277,6 +279,21 @@ Bracketed Paste를 지원하는 터미널에서는 여러 줄 붙여넣기를 �
 
 세션 기록은 SDK가 `~/.cvp/agent/projects/` 아래에 저장하고, `listSessions()`, `resume` 옵션으로 목록 조회와 재개를 합니다. 세션별 사용량 원장은 `~/.cvp/usage/<session-id>.json`에 저장됩니다.
 
+## 원격 제어 (Remote Control)
+
+실행 중인 `cvp` 세션을 휴대폰·태블릿·다른 PC의 브라우저에서 실시간으로 확인하고 제어합니다. 모델 호출과 명령 실행은 호스트에서만 일어나고, Relay는 종단간 암호화된 메시지만 중계합니다(API Key·WIF 자격 증명은 Relay로 가지 않습니다).
+
+```bash
+cvp --auth api-key remote-control      # 헤드리스 호스트(세션 유지·재시작 복구)
+cvp --auth wif -c --remote             # 이어서 하는 대화형 세션을 원격에 연결
+cvp relay serve                        # Relay + Remote Web(PWA)
+cvp remote login                       # 호스트를 NS Account로 Relay에 로그인(토큰 자동 갱신)
+```
+
+운영 Relay는 NS Account에 서비스로 등록해 계정 연결(Service Account Linking)로 사용자를 확인합니다. 기기는 Web에서 NS Account로 로그인하고, 호스트는 `cvp remote login`으로 로그인합니다.
+
+대화형 세션 안에서는 `/remote start`, `/remote status`, `/remote pair`, `/remote stop`을 씁니다. 원격에서는 프롬프트·대기열·Steer·중단·긴급 중지·도구 승인(1회 허용/거부)·작업·비용·Git diff를 다룰 수 있고, 권한 모드는 낮추기만 할 수 있습니다. 자세한 내용은 [배포 가이드](docs/remote-control/DEPLOYMENT.md)와 [프로토콜](docs/remote-control/PROTOCOL.md)을 보세요.
+
 ## 테스트
 
 ```bash
@@ -307,7 +324,7 @@ npm test          # 빌드 + 단위 테스트 + Mock API 통합 테스트
 
 예: `cvp --subagent-tools -p "spawn_agent로 explorer와 reviewer를 생성하고 wait_agent로 결과를 모아줘"`
 실행 중인 에이전트에는 메시지를 보낼 수 없습니다. 먼저 완료를 기다리세요.
-에이전트 ID는 현재 부모 실행 안에서만 유효하며, 최대 3개 동시 실행·16개를 보관합니다.
+에이전트 ID는 현재 부모 실행 안에서만 유효합니다. `--subagent-tools`의 CVP 에이전트는 동시 실행 및 세션당 생성 개수에 별도 상한을 두지 않습니다. Claude 기본 Agent 도구는 SDK의 동시 실행 설정을 따릅니다.
 실행 시간 자체에는 한도가 없습니다. 응답도 도구 진행도 없는 상태가 15분(`subagentIdleSeconds`, 0은 끔) 이어질 때만 중단하고, 사용자 승인을 기다리는 시간은 세지 않습니다. `background: true` 작업에는 이 감시도 적용하지 않습니다. 턴 한도(기본 60)에 도달하거나 무응답으로 중단돼도 대화는 보존되므로 `send_message`로 같은 에이전트에 이어서 지시할 수 있습니다. 비용의 상한은 세션 예산이 맡습니다.
 일반 작업은 부모 턴 완료·Ctrl+C 시 중단하며, 백그라운드 작업은 유지합니다. `/stop <id>`나 cvp 종료·`/clear`·다른 세션 재개 시에는 함께 정리합니다.
 자식은 현재 부모 모델과 effort, 파일·명령 도구와 경로 제한 및 sandbox 설정을 사용합니다.
@@ -488,3 +505,39 @@ node test/mcp-public-https.mjs
 ```
 
 스크립트가 Pinggy에 임시 공개 HTTPS 터널을 열고, 별도 CVP 설정에 테스트 서버를 등록합니다. 인증 없는 요청이 HTTP 401로 거부되는지, 임시 환경변수 헤더 두 개로 인증한 뒤 도구 목록 조회와 승인된 호출이 성공하는지 검사합니다. 모델 응답은 로컬 모의 API가 제공하므로 Anthropic API 키나 Pinggy 계정이 필요하지 않습니다. 실행이 끝나면 터널과 테스트 설정을 정리합니다. 외부 네트워크에 의존하므로 일반 `npm test`에서는 실행하지 않습니다.
+
+
+### Anthropic WIF로 모델 조회 및 검증
+
+인증 방식은 `--auth`, 셸 환경변수 `CVP_AUTH_MODE`, `cvp config set authMode <mode>` 순으로 결정하며 기본값은 `api-key`입니다. 선택한 인증이 실패하면 명령이 오류로 종료됩니다.
+
+WIF를 사용하려면 Claude Console에서 서비스 계정과 federation rule을 구성한 뒤 셸 환경에 `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`을 설정하세요. Rule에 따라 `ANTHROPIC_WORKSPACE_ID`와 `ANTHROPIC_SERVICE_ACCOUNT_ID`도 설정할 수 있습니다. JWT 파일 경로는 절대 경로를 사용하고 파일 읽기 권한은 실행 사용자로 제한하세요. JWT에 `jti`가 있으면 각 교환 전에 토큰 공급자가 새 JWT를 준비해야 합니다.
+
+```powershell
+cvp --auth wif auth status
+cvp --auth wif models
+cvp --auth wif verify <model-id>
+```
+
+`auth status`는 로컬 설정을 표시하고 `verify`는 Claude API에 요청해 검증합니다. 로컬 GCP WIF로 대화형 세션을 열려면 아래 로컬 GCP 로그인 절차를 따르세요. 단일 프롬프트(-p)는 Console API 키로 실행할 수 있습니다. [Anthropic WIF 문서](https://platform.claude.com/docs/en/manage-claude/workload-identity-federation)
+
+GitHub-hosted Actions에서는 `id-token: write` 권한과 `CVP_WIF_PROVIDER=github-actions`를 설정하세요. CVP가 runner의 OIDC 엔드포인트에서 audience가 `https://api.anthropic.com`인 JWT를 교환할 때마다 새로 요청합니다. 이 방식에서는 JWT 파일 설정을 생략할 수 있습니다. [GitHub Actions용 Anthropic WIF 가이드](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions)
+
+#### 로컬 GCP 로그인
+
+관리자가 IAM Service Account Credentials API를 활성화하고 사용자에게 대상 Google 서비스 계정의 `roles/iam.serviceAccountOpenIdTokenCreator` 권한을 부여해야 합니다. Anthropic federation rule에는 Google issuer `https://accounts.google.com`, audience `https://api.anthropic.com`, 대상 서비스 계정의 정확한 숫자 subject와 이메일을 지정하세요. [Google ID 토큰 가이드](https://docs.cloud.google.com/docs/authentication/get-id-token) · [Anthropic GCP WIF 가이드](https://platform.claude.com/docs/en/manage-claude/wif-providers/gcp)
+
+```powershell
+$env:CVP_AUTH_MODE = 'wif'
+$env:CVP_WIF_PROVIDER = 'gcp'
+$env:CVP_GCP_SERVICE_ACCOUNT = 'cvp@your-project.iam.gserviceaccount.com'
+$env:ANTHROPIC_ORGANIZATION_ID = '<조직 UUID>'
+$env:ANTHROPIC_FEDERATION_RULE_ID = '<fdrl_...>'
+cvp auth login
+cvp models
+cvp verify <model-id>
+```
+
+`gcloud`가 PATH에 있으면 `cvp auth login`이 Google 로그인 화면을 열고 로그인 직후 Anthropic 인증까지 확인합니다. 이후 CVP는 각 교환에 필요한 서비스 계정 ID 토큰을 Google IAM API에서 직접 발급받습니다. `cvp auth refresh`는 기존 Google 로그인으로 새 토큰을 교환하고 모델 목록 접근을 확인합니다. 사용자가 JWT를 준비할 필요는 없습니다.
+
+대화형 세션은 `cvp --auth wif`로 열 수 있습니다. `cvp --auth wif sessions`로 이전 WIF 세션을 확인하고 `cvp --auth wif --resume <id>`로 이어가세요. CVP는 Agent SDK에 전달할 ID 토큰을 CVP 홈 아래 임시 디렉터리에서 자동 갱신하고 세션이 정상 종료되면 디렉터리를 정리합니다.
