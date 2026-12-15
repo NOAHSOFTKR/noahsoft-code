@@ -340,11 +340,15 @@ export async function openAgentFederation(auth: WifAuthContext, warn: (message: 
   let pending: Promise<void> | undefined;
   let closed = false;
   let warned = false;
+  // 원격 제어 화면에 호스트 인증 상태를 보여 주기 위한 값(토큰 자체는 보관하지 않음)
+  let expiresAt: number | undefined;
+  let lastFailureAt: number | undefined;
 
   function schedule(delay: number) {
     if (closed) return;
     timer = setTimeout(() => {
       pending = refresh().catch(() => {
+        lastFailureAt = Date.now();
         if (!closed && !warned) warn('WIF ID 토큰 갱신에 실패했습니다. Google 로그인 상태를 확인하세요.');
         warned = true;
         schedule(30_000);
@@ -359,6 +363,8 @@ export async function openAgentFederation(auth: WifAuthContext, warn: (message: 
     await writeFile(pendingFile, token, { mode: 0o600 });
     await rename(pendingFile, tokenFile);
     warned = false;
+    lastFailureAt = undefined;
+    if (Number.isFinite(payload.exp)) expiresAt = payload.exp * 1000;
     schedule(Math.max(30_000, payload.exp * 1000 - Date.now() - 300_000));
   }
 
@@ -369,9 +375,13 @@ export async function openAgentFederation(auth: WifAuthContext, warn: (message: 
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 
+  function status(): { expiresAt?: number; lastFailureAt?: number } {
+    return { expiresAt, lastFailureAt };
+  }
+
   try {
     await refresh();
-    return { env, close };
+    return { env, close, status };
   } catch (error) {
     await close();
     throw error;

@@ -106,6 +106,10 @@ export interface FileConfig {
   permissionMode?: string;
   /** auto 모드의 문맥 권한 해석 모델. 비우면 현재 세션 모델 */
   permissionClassifierModel?: string;
+  /** Remote Control Relay 주소(https://… , 로컬 개발은 http://127.0.0.1:…) */
+  remoteRelayUrl?: string;
+  /** 원격 승인 요청 만료 시간(초). 기본 900. */
+  remoteApprovalTimeoutSeconds?: number;
 }
 
 const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mode' | 'effort' | 'inputAction' | 'interruptKey' | 'keymap'> = {
@@ -131,6 +135,8 @@ const CONFIG_KEYS: Record<string, 'string' | 'number' | 'boolean' | 'list' | 'mo
   authMode: 'string',
   permissionMode: 'mode',
   permissionClassifierModel: 'string',
+  remoteRelayUrl: 'string',
+  remoteApprovalTimeoutSeconds: 'number',
 };
 /** `cvp config set` 에서 쓰는 별칭 */
 const KEY_ALIASES: Record<string, string> = {

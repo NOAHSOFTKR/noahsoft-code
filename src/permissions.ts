@@ -4,6 +4,7 @@ import { ACTION_LABELS, type ContextualPermissions, type Decision } from './cont
 import { cvpHome } from './config.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import chalk from 'chalk';
 import type { CanUseTool, HookCallback, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 
@@ -110,7 +111,25 @@ export function visible(text: string): string {
   return text.replace(/\x1b/g, '␛').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩]/g, '�');
 }
 
-export type Asker = (question: string, signal?: AbortSignal) => Promise<string>;
+/**
+ * 승인 질문의 구조화된 내용. 기존 정책이 ASK로 판단한 뒤에만 만들어지며, 원격 승인 화면에 표시된다.
+ * 판단은 이 파일의 기존 정책이 하고, 이 값은 그 결과와 근거를 전달할 뿐이다.
+ */
+export interface ApprovalContext {
+  toolName: string;
+  title: string;
+  /** ANSI 없는 입력 설명(명령, 대상 파일, 변경 미리보기) */
+  description: string;
+  dangerous: boolean;
+  sensitive: boolean;
+  fromSubagent: boolean;
+  reasons: string[];
+  decisionReason?: string;
+  /** 'a'(세션 동안 허용·편집 자동승인 전환)를 받을 수 있는지. 원격 승인은 이 값과 무관하게 1회 허용·거부만 보낸다. */
+  allowAlways: boolean;
+}
+
+export type Asker = (question: string, signal?: AbortSignal, context?: ApprovalContext) => Promise<string>;
 
 /**
  * 권한 모드
@@ -332,7 +351,7 @@ export interface CanUseToolDeps {
  * 터미널 질문과 외부 승인 인터페이스(예: Remote Control)에 같은 요청을 동시에 내고 먼저 온 답을 쓴다.
  * 외부 응답은 요청 ID에 묶여 한 번만 받으며, 다른 요청에 재사용되지 않는다.
  */
-async function askWithExternal(engine: ContextualPermissions, decision: Decision, toolName: string, dangerous: boolean, question: string, ask: Asker, signal: AbortSignal): Promise<string> {
+async function askWithExternal(engine: ContextualPermissions, decision: Decision, toolName: string, dangerous: boolean, question: string, ask: Asker, signal: AbortSignal, context?: ApprovalContext): Promise<string> {
   const local = new AbortController();
   const onAbort = () => local.abort();
   signal.addEventListener('abort', onAbort, { once: true });
@@ -345,7 +364,7 @@ async function askWithExternal(engine: ContextualPermissions, decision: Decision
       engine.recordAnswer(decision.id, answer.answer === 'allow' ? 'allowed' : 'denied', answer.by);
       return answer.answer === 'allow' ? 'y' : 'n';
     });
-    return await Promise.race([external, ask(question, local.signal)]);
+    return await Promise.race([external, ask(question, local.signal, context)]);
   } finally {
     local.abort();
     signal.removeEventListener('abort', onAbort);
@@ -450,9 +469,14 @@ export function makeCanUseTool(deps: CanUseToolDeps): CanUseTool {
     const question = chalk.bold(`  허용할까요? [y=허용 / n=거부${always}] `);
     for (;;) {
       if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
+      const context: ApprovalContext = {
+        toolName, title, description: stripVTControlCharacters(describeToolInput(toolName, input)), dangerous, sensitive, fromSubagent,
+        reasons: [...shell.reasons.map(visible), ...(sensitive ? ['자격 증명 파일이거나 .git 내부입니다.'] : [])],
+        decisionReason: opts.decisionReason ? visible(opts.decisionReason) : undefined, allowAlways: !!always,
+      };
       const ans = (contextual && engine?.hasApprovalListeners()
-        ? await askWithExternal(engine, contextual, toolName, dangerous, question, deps.ask, opts.signal)
-        : await deps.ask(question, opts.signal)).trim().toLowerCase();
+        ? await askWithExternal(engine, contextual, toolName, dangerous, question, deps.ask, opts.signal, context)
+        : await deps.ask(question, opts.signal, context)).trim().toLowerCase();
       if (opts.signal.aborted) return { behavior: 'deny', message: '중단됨', interrupt: true };
       if (deps.guard.targetsOf(toolName, input).some(item => !deps.guard.allows(item) || isProtectedPath(item))) return { behavior: 'deny', message: '승인 대기 중 경로가 변경되어 거부했습니다.' };
       if ((isShell || isWrite || externalMcp) && deps.state.mode === 'plan') return { behavior: 'deny', message: PLAN_DENY };

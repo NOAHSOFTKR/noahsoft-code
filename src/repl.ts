@@ -28,6 +28,9 @@ export interface ReplContext {
   resume?: string;
   continueLast?: boolean;
   raw: boolean;
+  /** Start Remote Control for this terminal session (--remote). */
+  remote?: { relay?: string };
+  federationStatus?: () => { expiresAt?: number; lastFailureAt?: number };
 }
 
 
@@ -45,6 +48,7 @@ ${chalk.bold('내부 명령어')}
   /checks [failed] [turn [번호]]  실제 관찰한 명령 결과와 실패 출력 보기
   /review [turn [번호]]  턴 패치를 도구 없이 모델로 검토
   /status            상태 패널 표시·숨기기 (파이프에서는 상태 출력)
+  /remote [start|status|pair|stop]  이 세션의 원격 제어 시작·상태·기기 페어링·중지
   /usage             토큰 사용량 및 예상 비용
   /budget [USD]      세션 예산 조회 / 이 세션의 한도 변경
   /context /autocompact /cache  압축 여유·캐시 추정 상태
@@ -224,6 +228,9 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     return `관찰된 명령 ${commands.length}개 · 성공 ${succeeded} · 실패 ${failed}${unknown ? ` · 미확인 ${unknown}` : ''}`;
   };
   let tracker!: CostTracker;
+  // Remote Control (attached to this terminal session). The REPL stays the owner of the session.
+  let remoteHost: import('./remote/host/index.js').RemoteHost | undefined;
+  let attached: import('./remote/host/attached.js').AttachedSession | undefined;
   let orgId: string | undefined = ctx.wif?.organizationId;
 
   const newSession = (resume?: string, continueLast?: boolean) => {
@@ -242,7 +249,9 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       tracker,
       guard,
       permState,
-      ask,
+      // With Remote Control on, policy approvals race between this terminal and paired devices.
+      ask: (question, signal, context) => attached && context ? attached.ask(question, signal, context, ask) : ask(question, signal),
+      onEvent: event => attached?.agentEvent(event),
       sandbox: cfg.sandbox,
       raw: ctx.raw,
       ...(interactive ? { out: write } : {}),
@@ -373,7 +382,80 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     return sessions;
   };
 
+  // Pipe mode: remote prompts wait in their own FIFO that only the main prompt reads,
+  // so they can never answer an approval or other question asked on stdin.
+  const remoteLines: string[] = [];
+  let remoteDelivered: string | undefined;
+  const submitRemote = (text: string) => {
+    if (interactive) { interactive.enqueueRemote(text); return; }
+    if (atMainPrompt && waiters.length === 1 && !lines.length) { remoteDelivered = text; waiters.shift()!(text); }
+    else remoteLines.push(text);
+  };
+  /** Emergency stop: drops prompts waiting in this terminal's queue. Returns how many were dropped. */
+  const dropQueued = () => {
+    if (interactive) return interactive.clearQueued();
+    return remoteLines.splice(0).length;
+  };
+
   const commands: Record<string, (arg: string) => Promise<boolean | void>> = {
+    async remote(arg) {
+      const [action = remoteHost ? 'status' : 'start'] = arg.trim().split(/\s+/).filter(Boolean);
+      const { printPairing, resolveRelayUrl, approvalTimeoutMs } = await import('./remote/cli.js');
+      switch (action) {
+        case 'start': {
+          if (remoteHost) { write('원격 제어가 이미 켜져 있어요. /remote status\n'); return; }
+          const relayUrl = resolveRelayUrl(ctx.remote?.relay);
+          const { RemoteHost } = await import('./remote/host/index.js');
+          const { AttachedSession } = await import('./remote/host/attached.js');
+          const host = await RemoteHost.start({
+            cfg, model, relayUrl, persist: false, approvalTimeoutMs: approvalTimeoutMs(),
+            auth: { apiKey: ctx.apiKey, federation: ctx.federation }, authMode: ctx.wif ? 'wif' : 'api-key', federationStatus: ctx.federationStatus,
+            log: line => write(ui.dim(`[remote] ${line}\n`)),
+            // Pipe mode cannot ask without consuming queued input; the one-time link alone authorizes pairing (as in remote-control).
+            confirmPairing: interactive ? async info => ((await ask(`새 기기 "${info.name}" (지문 ${info.fingerprint}) 를 등록할까요? [y/N] `)) ?? '').trim().toLowerCase() === 'y' : undefined,
+          });
+          remoteHost = host;
+          attached = new AttachedSession({
+            title: `터미널 · ${cfg.cwd.split(/[\\/]/).pop() || cfg.cwd}`, cwd: cfg.cwd, apiKey: ctx.apiKey, ceiling: cfg.permissionMode, permState, broker: host.manager.broker,
+            agent: () => session, tracker: () => tracker, submit: submitRemote,
+            queue: () => interactive ? interactive.queue : [...remoteLines, ...lines], turns: () => turnRecords,
+            interrupt: () => interrupt(), onModeChange: () => announceMode(),
+            dropQueued: () => { const n = dropQueued(); if (n) write(ui.warn(`\n원격 긴급 중지: 대기 중이던 요청 ${n}개를 취소했어요.\n`)); return n; },
+            audit: (event, fields) => host.manager.audit.record(event, fields),
+          });
+          host.manager.add(attached);
+          write(ui.ok(`✔ 원격 제어를 시작했어요 · Relay ${relayUrl} · 호스트 지문 ${host.identity.fingerprint}\n`) +
+            ui.dim('  원격 승인은 1회 허용/거부만 가능하고, 원격에서 권한 모드를 넓히거나 슬래시 명령을 실행할 수 없어요.\n'));
+          if (!host.devices.list().some(d => !d.revokedAt)) await commands.remote('pair');
+          return;
+        }
+        case 'pair': {
+          if (!remoteHost) throw new Error('먼저 /remote start 로 원격 제어를 켜세요.');
+          if (!await remoteHost.waitOnline()) write(ui.warn(`Relay에 아직 연결되지 않았어요(${remoteHost.connector.lastError ?? remoteHost.connector.state}). 연결된 뒤에 링크를 쓸 수 있어요.\n`));
+          const offer = await remoteHost.pair();
+          printPairing(write, offer.url, offer.expiresAt, remoteHost.identity.fingerprint);
+          return;
+        }
+        case 'status': {
+          if (!remoteHost) { write('원격 제어가 꺼져 있어요. /remote start 로 켤 수 있어요.\n'); return; }
+          const st = remoteHost.status();
+          write([`원격 제어: ${st.state}${st.lastError ? ` (${st.lastError})` : ''}`, `Relay: ${st.relay}`, `호스트: ${st.hostName} · 지문 ${st.fingerprint}`,
+            `연결된 기기: ${st.connectedDevices} / 등록 ${st.devices} · 대기 중 원격 승인 ${st.pendingApprovals}`, `호스트 인증: ${st.auth.mode} ${st.auth.state}${st.auth.detail ? ` · ${st.auth.detail}` : ''}`].join('\n') + '\n');
+          return;
+        }
+        case 'stop': {
+          if (!remoteHost) { write('원격 제어가 꺼져 있어요.\n'); return; }
+          const host = remoteHost;
+          remoteHost = undefined;
+          attached = undefined;
+          await host.stop();
+          write(ui.ok('원격 제어를 중지했어요. 이 터미널 세션은 계속됩니다.\n'));
+          return;
+        }
+        default:
+          throw new Error('사용법: /remote start | status | pair | stop');
+      }
+    },
     async config(arg) { configure(arg); },
     async setting(arg) { configure(arg); },
     async context() { await session.refreshRuntimeStatus();write(session.runtimeStatus.lines().join('\n')+'\n'); },
@@ -731,21 +813,33 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
     },
   };
 
+  if (ctx.remote) {
+    try { await commands.remote('start'); }
+    catch (error) { write(ui.err(`원격 제어를 시작하지 못했어요: ${error instanceof Error ? error.message : String(error)}\n`)); }
+  }
   try {
     for (;;) {
       await interruptPending;
       if (interactive?.closed) break;
       atMainPrompt = true;
-      let text = await readLine(mainPrompt());
+      let fromRemote = false;
+      let text: string | null;
+      if (!interactive && remoteLines.length) { text = remoteLines.shift()!; fromRemote = true; }
+      else {
+        text = await readLine(mainPrompt());
+        if (text !== null && remoteDelivered !== undefined && text === remoteDelivered) fromRemote = true;
+        remoteDelivered = undefined;
+      }
       atMainPrompt = false;
       if (text === null) break;
-      while (!interactive && text.endsWith('\\')) {
+      while (!interactive && !fromRemote && text.endsWith('\\')) {
         const more = await readLine(chalk.dim('… '));
         if (more === null) break;
         text = text.slice(0, -1) + '\n' + more;
       }
       const trimmed = text.trim();
       if (!trimmed) continue;
+      if (fromRemote && trimmed.startsWith('/')) continue; // Validated on receipt; never run a remote command.
       if (trimmed.startsWith('/')) {
         const [name, ...rest] = trimmed.slice(1).split(/\s+/);
         const command = name.toLowerCase();
@@ -769,8 +863,10 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
         if (interactive?.closed) break;
         before = await captureTurnFiles(cfg.cwd).catch(() => undefined);
         if (interactive?.closed) break;
+        attached?.turnStart(trimmed);
         const outcome = await session.send(trimmed);
         currentTurn = turnNumber + 1;
+        attached?.turnEnd(outcome, undefined, currentTurn);
         commandEvidence = outcome.commandEvidence ?? [];
         if (outcome.error) write(ui.err(`\n✖ ${outcome.error}\n`));
         const r = outcome.result;
@@ -791,6 +887,7 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
           write(ui.err(`세션이 종료되었습니다: ${session.dead}\n/clear 로 새 세션을 시작할 수 있습니다.\n`));
         }
       } catch (err) {
+        if (currentTurn === undefined) attached?.turnEnd(undefined, err instanceof Error ? err.message : String(err));
         if (err instanceof BudgetExceededError) write(ui.err(`✖ ${err.message}\n`) + ui.dim(budgetHelp + '\n'));
         else write(ui.err(`✖ ${err instanceof Error ? err.message : String(err)}\n`));
       } finally {
@@ -826,6 +923,7 @@ export async function runRepl(ctx: ReplContext): Promise<void> {
       }
     }
   } finally {
+    if (remoteHost) await remoteHost.stop().catch(() => undefined);
     try { await session.close(); }
     finally {
       rl.close();
